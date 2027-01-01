@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '3.4'
+BSM_VERSION = '3.5'
 AUDIO_VERSION = '3.2'
 
 # ------------------------------- Настройки --------------------------------
@@ -2831,6 +2831,8 @@ def _deflect_homing(spaz: Spaz, bomb: Bomb) -> None:
         bomb._source_player = spaz.source_player  # type: ignore[attr-defined]
     if back_to is not None:
         bomb._bst_levitate = True  # type: ignore[attr-defined]
+        if not state.get('low'):
+            _attach_fly_pass_mat(bomb)
     if (not getattr(bomb, '_bst_ice_orb', False)
             and not state.get('touring')
             and not state.get('low')):
@@ -8025,47 +8027,102 @@ class BSMPlugin(babase.Plugin):
     def on_app_running(self) -> None:
         threading.Thread(target=_check_for_updates, daemon=True).start()
 
+_SKY_PLANE_Z = -5.5
+_SKY_RAMPAGE_CENTER = (0.35, 5.05, -4.10)
+_SKY_BRIDGIT_CENTER = (-0.22, 3.75, -1.53)
+_SKY_CENTER_SHIFT_X = 0.96  # Centers always_land_level around x = 0.0.
+
+
+def _sky_pivot_pos(
+    center: tuple[float, float, float],
+    target: tuple[float, float, float],
+    rot_z_deg: float,
+) -> tuple[float, float, float]:
+    """Ballistica terrain_node.cc exact pivot compensation for Z rotation.
+
+    Matrix44fRotate * Matrix44fTranslate rotates local vertices around the
+    origin first (CCW in XY for +deg) and translates second.
+    """
+    rad = math.radians(rot_z_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    rx = center[0] * ca - center[1] * sa
+    ry = center[0] * sa + center[1] * ca
+    return (target[0] - rx, target[1] - ry, target[2] - center[2])
+
+
+def _sky_cooldown_ready(
+    entries: list[tuple[bs.Node, float]], node: bs.Node, now: float
+) -> bool:
+    """Prune expired/dead entries and return True if node is off cooldown."""
+    alive: list[tuple[bs.Node, float]] = []
+    blocked = False
+    for n, until in entries:
+        if n and now < until:
+            alive.append((n, until))
+            if n == node:
+                blocked = True
+    entries[:] = alive
+    return not blocked
+
+
+def _sky_is_buoy(engine: dict[str, Any], node: bs.Node) -> bool:
+    for buoy, _anchor in engine.get('buoys', ()):
+        if buoy and buoy == node:
+            return True
+    return False
+
+
 class _MegaSkyDefs:
-    """Bounds and spawns for the 3x flying sky map (XY plane, z = -5.5)."""
+    """Camera-safe ~3x Happy Thoughts arena bounds and spawns (z = -5.5).
+
+    GameCamera hard-clamps pan to [-9, 9] and FOV to 120 deg; 72x30 m gives
+    2160 m^2 (3.00x Happy Thoughts' 721 m^2) with max fov_x = 105 deg so
+    every wing, platform, and portal stays sharp and visible.
+    """
 
     points: dict[str, tuple[float, ...]] = {
-        'ffa_spawn1': (-34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
-        'ffa_spawn2': (34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
-        'ffa_spawn3': (-6.0, 9.2, -5.5, 1.4, 1.4, 0.1),
-        'ffa_spawn4': (6.0, 9.2, -5.5, 1.4, 1.4, 0.1),
-        'ffa_spawn5': (0.0, 30.2, -5.5, 1.4, 1.4, 0.1),
-        'ffa_spawn6': (0.0, 5.8, -5.5, 1.6, 1.4, 0.1),
-        'spawn1': (-34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
-        'spawn2': (34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
-        'flag1': (-36.0, 8.5, -5.5),
-        'flag2': (36.0, 8.5, -5.5),
-        'flag3': (0.0, 5.5, -5.5),
-        'flag4': (0.0, 29.8, -5.5),
-        'flag_default': (0.0, 13.0, -5.5),
-        'spawn_by_flag1': (-34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
-        'spawn_by_flag2': (34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
-        'spawn_by_flag3': (-1.4, 5.6, -5.5, 1.0, 0.7, 0.1),
-        'spawn_by_flag4': (0.5, 30.0, -5.5, 0.8, 0.7, 0.1),
-        'powerup_spawn1': (-28.0, 12.2, -5.5),
-        'powerup_spawn2': (28.0, 12.2, -5.5),
-        'powerup_spawn3': (-20.0, 24.5, -5.5),
-        'powerup_spawn4': (20.0, 24.5, -5.5),
-        'powerup_spawn5': (0.0, 16.5, -5.5),
-        'powerup_spawn6': (0.0, 30.2, -5.5),
+        'ffa_spawn1': (-27.5, 10.6, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
+        'ffa_spawn2': (27.5, 10.6, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
+        'ffa_spawn3': (-7.5, 9.2, _SKY_PLANE_Z, 1.2, 1.0, 0.1),
+        'ffa_spawn4': (7.5, 9.2, _SKY_PLANE_Z, 1.2, 1.0, 0.1),
+        'ffa_spawn5': (0.0, 24.8, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
+        'ffa_spawn6': (0.0, 6.8, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
+        'spawn1': (-25.5, 10.6, _SKY_PLANE_Z, 1.3, 1.0, 0.1),
+        'spawn2': (25.5, 10.6, _SKY_PLANE_Z, 1.3, 1.0, 0.1),
+        'flag1': (-26.0, 10.1, _SKY_PLANE_Z),
+        'flag2': (26.0, 10.1, _SKY_PLANE_Z),
+        'flag3': (0.0, 6.2, _SKY_PLANE_Z),
+        'flag4': (0.0, 24.3, _SKY_PLANE_Z),
+        'flag_default': (0.0, 6.2, _SKY_PLANE_Z),
+        'spawn_by_flag1': (-25.5, 10.6, _SKY_PLANE_Z, 1.3, 0.8, 0.1),
+        'spawn_by_flag2': (25.5, 10.6, _SKY_PLANE_Z, 1.3, 0.8, 0.1),
+        'spawn_by_flag3': (-1.4, 6.6, _SKY_PLANE_Z, 1.0, 0.7, 0.1),
+        'spawn_by_flag4': (0.5, 24.6, _SKY_PLANE_Z, 0.8, 0.7, 0.1),
+        'powerup_spawn1': (-22.5, 11.2, _SKY_PLANE_Z),
+        'powerup_spawn2': (22.5, 11.2, _SKY_PLANE_Z),
+        'powerup_spawn3': (-11.0, 11.0, _SKY_PLANE_Z),
+        'powerup_spawn4': (11.0, 11.0, _SKY_PLANE_Z),
+        'powerup_spawn5': (0.0, 11.4, _SKY_PLANE_Z),
+        'powerup_spawn6': (0.0, 25.0, _SKY_PLANE_Z),
     }
     boxes: dict[str, tuple[float, ...]] = {
         'area_of_interest_bounds': (
-            0.0, 17.5, -5.4, 0.0, 0.0, 0.0, 102.0, 46.0, 2.0
+            0.0, 16.0, -5.4, 0.0, 0.0, 0.0, 72.0, 30.0, 2.0
         ),
         'map_bounds': (
-            0.0, 17.5, -5.7, 0.0, 0.0, 0.0, 124.0, 66.0, 16.0
+            0.0, 16.0, -5.7, 0.0, 0.0, 0.0, 92.0, 48.0, 18.0
         ),
     }
 
 
 class _BsmMegaSky(bs.Map):
-    """Huge ~3x Happy Thoughts flying map with solid sky obstacles that
-    small homing bombs pass right through."""
+    """Rewritten ~3x flying archipelago powered by _BsmSkyEngine.
+
+    Features pivot-compensated platforms, paired top+bottom sky geometry,
+    camera-safe 72x30 m bounds, twin warp gates, thermal updraft columns,
+    a central boost ring, tethered sky bumper buoys, and solid obstacles
+    that small homing bombs pass cleanly through.
+    """
 
     defs = _MegaSkyDefs
     name = 'BSM Меганебо'
@@ -8097,22 +8154,359 @@ class _BsmMegaSky(bs.Map):
                 _classicmapassets.meshes.always_land_vrfill_mound.get()
             ),
             'vr_fill_mound_tex': _classicmapassets.textures.vr_fill_mound.get(),
-            'obs_mesh': _classicmapassets.meshes.bridgit_level_top.get(),
-            'obs_collide': _classicmapassets.meshes.bridgit_level_collide.get(),
-            'obs_tex': _classicmapassets.textures.bridgit_level_color.get(),
+            'wing_mesh': _classicmapassets.meshes.rampage_level.get(),
+            'wing_bottom': _classicmapassets.meshes.rampage_level_bottom.get(),
+            'wing_collide': (
+                _classicmapassets.meshes.rampage_level_collide.get()
+            ),
+            'wing_tex': _classicmapassets.textures.rampage_level_color.get(),
+            'crown_mesh': _classicmapassets.meshes.bridgit_level_top.get(),
+            'crown_bottom': (
+                _classicmapassets.meshes.bridgit_level_bottom.get()
+            ),
+            'crown_collide': (
+                _classicmapassets.meshes.bridgit_level_collide.get()
+            ),
+            'crown_tex': _classicmapassets.textures.bridgit_level_color.get(),
+            'buoy_mesh': _classicassets.meshes.powerup_simple.get(),
+            'buoy_tex': _classicmapassets.textures.lake_frigid.get(),
         }
 
     @classmethod
     def get_music_type(cls) -> bs.MusicType:
         return bs.MusicType.FLYING
 
+    def is_point_near_edge(self, point: bs.Vec3, running: bool = False) -> bool:
+        """2D XY flying arena edge check (base Map checks XZ)."""
+        return (
+            abs(point.x) > 35.0
+            or point.y < 3.6
+            or point.y > 30.5
+        )
+
+    def _place_slab(
+        self,
+        kind: str,
+        target: tuple[float, float, float],
+        rot_z: float,
+        materials: list[bs.Material],
+        color: tuple[float, float, float],
+    ) -> bs.Node:
+        """Place a pivot-compensated top+bottom terrain slab on z = -5.5."""
+        if kind == 'crown':
+            center = _SKY_BRIDGIT_CENTER
+            mesh_k, bot_k, col_k, tex_k = (
+                'crown_mesh', 'crown_bottom', 'crown_collide', 'crown_tex'
+            )
+        else:
+            center = _SKY_RAMPAGE_CENTER
+            mesh_k, bot_k, col_k, tex_k = (
+                'wing_mesh', 'wing_bottom', 'wing_collide', 'wing_tex'
+            )
+        pos = _sky_pivot_pos(center, target, rot_z)
+        rot = (0.0, 0.0, rot_z)
+        top = bs.newnode(
+            'terrain',
+            attrs={
+                'position': pos,
+                'rotate': rot,
+                'mesh': self.preloaddata[mesh_k],
+                'collision_mesh': self.preloaddata[col_k],
+                'color_texture': self.preloaddata[tex_k],
+                'color': color,
+                'materials': materials,
+            },
+        )
+        bs.newnode(
+            'terrain',
+            attrs={
+                'position': pos,
+                'rotate': rot,
+                'mesh': self.preloaddata[bot_k],
+                'lighting': False,
+                'color_texture': self.preloaddata[tex_k],
+                'color': color,
+            },
+        )
+        return top
+
+    def _make_portal_fx(
+        self,
+        pos: tuple[float, float, float],
+        color: tuple[float, float, float],
+    ) -> tuple[bs.Node, bs.Node]:
+        outer = bs.newnode(
+            'locator',
+            attrs={
+                'shape': 'circleOutline',
+                'position': pos,
+                'color': color,
+                'opacity': 0.78,
+                'size': [2.6],
+                'draw_beauty': True,
+                'drawShadow': False,
+                'additive': True,
+            },
+        )
+        inner = bs.newnode(
+            'locator',
+            attrs={
+                'shape': 'circle',
+                'position': pos,
+                'color': color,
+                'opacity': 0.24,
+                'size': [1.85],
+                'draw_beauty': True,
+                'drawShadow': False,
+                'additive': True,
+            },
+        )
+        bs.newnode(
+            'light',
+            attrs={
+                'position': pos,
+                'color': color,
+                'radius': 0.45,
+                'intensity': 0.34,
+                'height_attenuated': False,
+                'volume_intensity_scale': 0.2,
+            },
+        )
+        return outer, inner
+
+    def _handle_portal(
+        self,
+        dest: tuple[float, float, float],
+        src_col: tuple[float, float, float],
+        dst_col: tuple[float, float, float],
+        push_x: float,
+    ) -> None:
+        activity = bs.getactivity(doraise=False)
+        if activity is None:
+            return
+        engine = activity.customdata.get('bsm_sky_engine')
+        if engine is None:
+            return
+        try:
+            node = bs.getcollision().opposingnode
+        except bs.NotFoundError:
+            return
+        if not node or _sky_is_buoy(engine, node):
+            return
+        ntype = node.getnodetype()
+        if ntype not in ('spaz', 'bomb'):
+            return
+        now = bs.time()
+        if not _sky_cooldown_ready(engine['portal_cd'], node, now):
+            return
+        engine['portal_cd'].append((node, now + 1.15))
+        src_pos = node.position
+        exit_pos = (dest[0] + push_x * 1.1, dest[1], _SKY_PLANE_Z)
+        if ntype == 'spaz':
+            spaz = node.getdelegate(Spaz)
+            if spaz is None or not spaz.is_alive():
+                return
+            yaw = 90.0 if push_x > 0 else -90.0
+            spaz.handlemessage(bs.StandMessage(exit_pos, yaw))
+            try:
+                node.handlemessage(
+                    'impulse', exit_pos[0], exit_pos[1], exit_pos[2],
+                    push_x * 5.0, 2.0, 0.0, 140.0, 0.0, 0, 0,
+                    push_x, 0.25, 0.0,
+                )
+            except Exception:
+                pass
+        else:
+            vel = tuple(getattr(node, 'velocity', (0.0, 0.0, 0.0)))
+            speed = math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
+            out_speed = min(34.0, max(10.0, speed * 1.12))
+            dir_y = vel[1] / max(speed, 1.0)
+            out_dir, _ = _norm((push_x, dir_y * 0.65, 0.0))
+            node.position = exit_pos
+            node.velocity = tuple(c * out_speed for c in out_dir)
+            bomb = node.getdelegate(Bomb)
+            if bomb is not None:
+                homing = getattr(bomb, '_bst_homing', None)
+                if homing is not None:
+                    homing['last'] = exit_pos
+                shell_st = getattr(bomb, '_bst_shell_state', None)
+                if shell_st is not None:
+                    shell_st['last'] = exit_pos
+                    shell_st['heading'] = out_dir
+                    shell_st['speed'] = max(
+                        float(shell_st.get('speed', SHOT_SPEED)), out_speed
+                    )
+        _ring(src_pos, src_col, 2.2, 0.22)
+        _ring(exit_pos, dst_col, 2.6, 0.28)
+        _flash(exit_pos, dst_col, 0.48, 0.72, 0.9, 0.16)
+        _snd('bsm_implosion_pull', 0.45, src_pos)
+        _snd('activate_beep', 0.5, exit_pos)
+
+    def _handle_updraft_overlap(self, entered: bool) -> None:
+        activity = bs.getactivity(doraise=False)
+        if activity is None:
+            return
+        engine = activity.customdata.get('bsm_sky_engine')
+        if engine is None:
+            return
+        try:
+            node = bs.getcollision().opposingnode
+        except bs.NotFoundError:
+            return
+        if not node or _sky_is_buoy(engine, node):
+            return
+        if node.getnodetype() not in ('spaz', 'bomb'):
+            return
+        ulist = engine['updraft_nodes']
+        if entered:
+            if not any(n == node for n in ulist):
+                ulist.append(node)
+        else:
+            engine['updraft_nodes'] = [n for n in ulist if n and n != node]
+
+    def _handle_boost_ring(self) -> None:
+        activity = bs.getactivity(doraise=False)
+        if activity is None:
+            return
+        engine = activity.customdata.get('bsm_sky_engine')
+        if engine is None:
+            return
+        try:
+            node = bs.getcollision().opposingnode
+        except bs.NotFoundError:
+            return
+        if not node or _sky_is_buoy(engine, node):
+            return
+        ntype = node.getnodetype()
+        if ntype not in ('spaz', 'bomb'):
+            return
+        now = bs.time()
+        if not _sky_cooldown_ready(engine['boost_cd'], node, now):
+            return
+        engine['boost_cd'].append((node, now + 1.2))
+        pos = node.position
+        vel = tuple(getattr(node, 'velocity', (0.0, 0.0, 0.0)))
+        heading, spd = _norm((vel[0], vel[1], 0.0))
+        if spd < 0.8:
+            heading = (0.0, 1.0, 0.0)
+        if ntype == 'spaz':
+            try:
+                node.handlemessage(
+                    'impulse', pos[0], pos[1], pos[2],
+                    heading[0] * 14.0, heading[1] * 14.0, 0.0,
+                    260.0, 0.0, 0, 0,
+                    heading[0], heading[1], 0.0,
+                )
+            except Exception:
+                pass
+        else:
+            new_spd = min(28.0, max(14.0, spd * 1.55))
+            node.velocity = (heading[0] * new_spd, heading[1] * new_spd, 0.0)
+            bomb = node.getdelegate(Bomb)
+            if bomb is not None:
+                shell_st = getattr(bomb, '_bst_shell_state', None)
+                if shell_st is not None:
+                    shell_st['speed'] = max(
+                        float(shell_st.get('speed', SHOT_SPEED)), new_spd
+                    )
+        _ring(pos, (0.45, 0.98, 1.15), 2.8, 0.24)
+        _flash(pos, (0.55, 0.95, 1.15), 0.42, 0.6, 0.82, 0.14)
+        _snd('swip2', 0.55, pos)
+
+    def _sky_tick(self) -> None:
+        if not self.node:
+            self._sky_timer = None
+            return
+        activity = bs.getactivity(doraise=False)
+        if activity is None:
+            return
+        engine = activity.customdata.get('bsm_sky_engine')
+        if engine is None:
+            return
+        tnow = bs.time()
+        engine['tick'] += 1
+        tick = engine['tick']
+
+        # 1. Buoyant thermal updraft push (capped vertical speed).
+        kept: list[bs.Node] = []
+        for node in engine['updraft_nodes']:
+            if not node:
+                continue
+            kept.append(node)
+            vel = getattr(node, 'velocity', (0.0, 0.0, 0.0))
+            if vel[1] >= 9.0:
+                continue
+            pos = node.position
+            mag = 58.0 if node.getnodetype() == 'spaz' else 24.0
+            try:
+                node.handlemessage(
+                    'impulse', pos[0], pos[1], pos[2],
+                    0.0, 2.5, 0.0, mag, 0.0, 0, 0, 0.0, 1.0, 0.0,
+                )
+            except Exception:
+                pass
+        engine['updraft_nodes'] = kept
+
+        # 2. Gentle spring tether for interactive floating sky buoys.
+        for buoy, anchor in engine['buoys']:
+            if not buoy:
+                continue
+            bp = buoy.position
+            dx, dy, dz = anchor[0] - bp[0], anchor[1] - bp[1], anchor[2] - bp[2]
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist > 0.08:
+                force = min(48.0, dist * 16.0)
+                nx, ny, nz = dx / dist, dy / dist, dz / dist
+                try:
+                    buoy.handlemessage(
+                        'impulse', bp[0], bp[1], bp[2],
+                        0.0, 0.0, 0.0, force, 0.0, 0, 0, nx, ny, nz,
+                    )
+                except Exception:
+                    pass
+
+        # 3. Restrained animated FX for portals, boost ring, and thermals.
+        pulse = 0.5 + 0.5 * math.sin(tnow * 3.8)
+        for outer, inner in engine['portal_fx']:
+            if outer:
+                outer.size = [2.45 + 0.25 * pulse]
+            if inner:
+                inner.opacity = 0.16 + 0.16 * pulse
+        b_out, b_in = engine['boost_fx']
+        if b_out:
+            b_out.size = [2.75 + 0.28 * (0.5 + 0.5 * math.sin(tnow * 5.0))]
+        if b_in:
+            b_in.opacity = 0.10 + 0.12 * pulse
+        for col_markers, bx in engine['thermal_fx']:
+            for idx, mk in enumerate(col_markers):
+                if mk:
+                    phase = (tnow * 0.55 + idx / float(len(col_markers))) % 1.0
+                    mk.position = (bx, 4.8 + phase * 12.2, _SKY_PLANE_Z)
+                    mk.opacity = 0.42 * math.sin(phase * math.pi)
+        if tick % 7 == 0:
+            for _, bx in engine['thermal_fx']:
+                try:
+                    bs.emitfx(
+                        position=(bx + random.uniform(-1.3, 1.3),
+                                  5.2 + random.uniform(0.0, 3.0),
+                                  _SKY_PLANE_Z),
+                        velocity=(0.0, 5.2, 0.0),
+                        count=1,
+                        scale=0.55,
+                        spread=0.2,
+                        emit_type='tendrils',
+                        tendril_type='thin_smoke',
+                    )
+                except Exception:
+                    pass
+
     def __init__(self) -> None:
         super().__init__(vr_overlay_offset=(0, -3.7, 2.5))
         shared = SharedObjects.get()
         activity = bs.getactivity()
 
-        # Bidirectional zero-collision pair: obstacles stay solid to fighters
-        # and ordinary bombs while small homing bombs fly straight through.
+        # Bidirectional zero-collision pair: floating sky obstacles stay solid
+        # to fighters and ordinary bombs while small homing bombs fly through.
         obs_mat = bs.Material()
         pass_mat = bs.Material()
         obs_mat.add_actions(
@@ -8132,54 +8526,50 @@ class _BsmMegaSky(bs.Map):
         activity.customdata['bsm_fly_obs_mat'] = obs_mat
         activity.customdata['bsm_fly_pass_mat'] = pass_mat
 
-        # 3x tiled base sky islands (wide ~90m flying archipelago).
-        self.node = None
-        for idx, xpos in enumerate((-30.0, 0.0, 30.0)):
-            island = bs.newnode(
-                'terrain',
-                delegate=self if idx == 1 else None,
-                attrs={
-                    'position': (xpos, 0.0, 0.0),
-                    'collision_mesh': self.preloaddata['collision_mesh'],
-                    'mesh': self.preloaddata['mesh'],
-                    'color_texture': self.preloaddata['tex'],
-                    'materials': [shared.footing_material],
-                },
-            )
-            if idx == 1:
-                self.node = island
-            bs.newnode(
-                'terrain',
-                attrs={
-                    'position': (xpos, 0.0, 0.0),
-                    'mesh': self.preloaddata['bottom_mesh'],
-                    'lighting': False,
-                    'color_texture': self.preloaddata['tex'],
-                },
+        # Core center island: single seamless always_land shifted to x = 0.
+        self.node = bs.newnode(
+            'terrain',
+            delegate=self,
+            attrs={
+                'position': (_SKY_CENTER_SHIFT_X, 0.0, 0.0),
+                'collision_mesh': self.preloaddata['collision_mesh'],
+                'mesh': self.preloaddata['mesh'],
+                'color_texture': self.preloaddata['tex'],
+                'materials': [shared.footing_material],
+            },
+        )
+        bs.newnode(
+            'terrain',
+            attrs={
+                'position': (_SKY_CENTER_SHIFT_X, 0.0, 0.0),
+                'mesh': self.preloaddata['bottom_mesh'],
+                'lighting': False,
+                'color_texture': self.preloaddata['tex'],
+            },
+        )
+
+        # Left & right flat sky wing decks (solid ground, clean air shafts).
+        wing_col = (0.94, 0.98, 1.04)
+        for wx in (-26.0, 26.0):
+            self._place_slab(
+                'wing', (wx, 8.8, _SKY_PLANE_Z), 0.0,
+                [shared.footing_material], wing_col,
             )
 
-        # Solid floating obstacles centered on z = -5.5 (bridgit sits at z~-1.5).
-        obs_layout = (
-            ((-20.0, 20.0, -4.0), (0.0, 0.0, -8.0)),   # Upper-left slab
-            ((20.0, 20.0, -4.0), (0.0, 0.0, 8.0)),     # Upper-right slab
-            ((0.0, 25.0, -4.0), (0.0, 0.0, 0.0)),      # High center crown
-            ((-15.0, 12.0, -4.0), (0.0, 0.0, 90.0)),   # Left-mid baffle
-            ((15.0, 12.0, -4.0), (0.0, 0.0, 90.0)),    # Right-mid baffle
-            ((-40.0, 16.0, -4.0), (0.0, 0.0, 72.0)),   # Far-left shield
-            ((40.0, 16.0, -4.0), (0.0, 0.0, -72.0)),   # Far-right shield
+        # Solid floating sky obstacles (small homing bombs ghost through).
+        obs_mats = [shared.footing_material, obs_mat]
+        obs_col = (0.62, 0.78, 0.96)
+        self._place_slab(
+            'crown', (0.0, 23.0, _SKY_PLANE_Z), 0.0, obs_mats, obs_col
         )
-        for opos, orot in obs_layout:
-            bs.newnode(
-                'terrain',
-                attrs={
-                    'position': opos,
-                    'rotate': orot,
-                    'mesh': self.preloaddata['obs_mesh'],
-                    'collision_mesh': self.preloaddata['obs_collide'],
-                    'color_texture': self.preloaddata['obs_tex'],
-                    'color': (0.68, 0.78, 0.94),
-                    'materials': [shared.footing_material, obs_mat],
-                },
+        for ox, oy, orot in (
+            (-24.5, 18.8, 0.0),
+            (24.5, 18.8, 0.0),
+            (-35.5, 15.8, 90.0),
+            (35.5, 15.8, -90.0),
+        ):
+            self._place_slab(
+                'wing', (ox, oy, _SKY_PLANE_Z), orot, obs_mats, obs_col
             )
 
         self.background = bs.newnode(
@@ -8203,13 +8593,212 @@ class _BsmMegaSky(bs.Map):
             },
         )
 
+        # --- Interactive _BsmSkyEngine features (no custom node attrs!) ---
+        trigger_cond = (
+            ('they_have_material', shared.player_material),
+            'or',
+            ('they_have_material', shared.object_material),
+        )
+        portal_a = (-31.8, 13.8, _SKY_PLANE_Z)
+        portal_b = (31.8, 13.8, _SKY_PLANE_Z)
+        col_a = (0.34, 0.94, 1.15)
+        col_b = (1.15, 0.70, 0.30)
+
+        pmat_a = bs.Material()
+        pmat_a.add_actions(
+            conditions=trigger_cond,
+            actions=(
+                ('modify_part_collision', 'collide', True),
+                ('modify_part_collision', 'physical', False),
+                ('call', 'at_connect', bs.WeakCallStrict(
+                    self._handle_portal, portal_b, col_a, col_b, -1.0
+                )),
+            ),
+        )
+        pmat_b = bs.Material()
+        pmat_b.add_actions(
+            conditions=trigger_cond,
+            actions=(
+                ('modify_part_collision', 'collide', True),
+                ('modify_part_collision', 'physical', False),
+                ('call', 'at_connect', bs.WeakCallStrict(
+                    self._handle_portal, portal_a, col_b, col_a, 1.0
+                )),
+            ),
+        )
+        for ppos, pmat in ((portal_a, pmat_a), (portal_b, pmat_b)):
+            bs.newnode(
+                'region',
+                attrs={
+                    'position': ppos,
+                    'scale': (2.6, 3.0, 3.0),
+                    'type': 'box',
+                    'materials': [pmat],
+                },
+            )
+        pfx_a = self._make_portal_fx(portal_a, col_a)
+        pfx_b = self._make_portal_fx(portal_b, col_b)
+
+        # Thermal updraft shafts in the clean gaps between center and wings.
+        up_mat = bs.Material()
+        up_mat.add_actions(
+            conditions=trigger_cond,
+            actions=(
+                ('modify_part_collision', 'collide', True),
+                ('modify_part_collision', 'physical', False),
+                ('call', 'at_connect', bs.WeakCallStrict(
+                    self._handle_updraft_overlap, True
+                )),
+                ('call', 'at_disconnect', bs.WeakCallStrict(
+                    self._handle_updraft_overlap, False
+                )),
+            ),
+        )
+        thermal_fx = []
+        for ux in (-16.5, 16.5):
+            bs.newnode(
+                'region',
+                attrs={
+                    'position': (ux, 11.0, _SKY_PLANE_Z),
+                    'scale': (4.0, 13.0, 3.8),
+                    'type': 'box',
+                    'materials': [up_mat],
+                },
+            )
+            markers = [
+                bs.newnode(
+                    'locator',
+                    attrs={
+                        'shape': 'circleOutline',
+                        'position': (ux, 5.0 + i * 3.0, _SKY_PLANE_Z),
+                        'color': (0.72, 0.94, 1.08),
+                        'opacity': 0.35,
+                        'size': [2.4 - 0.15 * i],
+                        'draw_beauty': True,
+                        'drawShadow': False,
+                        'additive': True,
+                    },
+                )
+                for i in range(4)
+            ]
+            thermal_fx.append((markers, ux))
+
+        # Central sky boost ring between center island and high crown.
+        boost_pos = (0.0, 14.5, _SKY_PLANE_Z)
+        boost_mat = bs.Material()
+        boost_mat.add_actions(
+            conditions=trigger_cond,
+            actions=(
+                ('modify_part_collision', 'collide', True),
+                ('modify_part_collision', 'physical', False),
+                ('call', 'at_connect', bs.WeakCallStrict(
+                    self._handle_boost_ring
+                )),
+            ),
+        )
+        bs.newnode(
+            'region',
+            attrs={
+                'position': boost_pos,
+                'scale': (3.0, 3.0, 3.0),
+                'type': 'box',
+                'materials': [boost_mat],
+            },
+        )
+        boost_fx = (
+            bs.newnode(
+                'locator',
+                attrs={
+                    'shape': 'circleOutline',
+                    'position': boost_pos,
+                    'color': (0.48, 0.98, 1.15),
+                    'opacity': 0.72,
+                    'size': [2.9],
+                    'draw_beauty': True,
+                    'drawShadow': False,
+                    'additive': True,
+                },
+            ),
+            bs.newnode(
+                'locator',
+                attrs={
+                    'shape': 'circle',
+                    'position': boost_pos,
+                    'color': (0.48, 0.98, 1.15),
+                    'opacity': 0.18,
+                    'size': [2.2],
+                    'draw_beauty': True,
+                    'drawShadow': False,
+                    'additive': True,
+                },
+            ),
+        )
+
+        # Tethered floating sky bumper buoys (dynamic physics, pass-through
+        # for small homing bombs).
+        buoys: list[tuple[bs.Node, tuple[float, float, float]]] = []
+        for bpos in ((-11.0, 15.8, _SKY_PLANE_Z), (11.0, 15.8, _SKY_PLANE_Z)):
+            buoy = bs.newnode(
+                'prop',
+                attrs={
+                    'body_scale': 1.65,
+                    'body': 'sphere',
+                    'position': bpos,
+                    'mesh': self.preloaddata['buoy_mesh'],
+                    'light_mesh': self.preloaddata['buoy_mesh'],
+                    'mesh_scale': 1.55,
+                    'shadow_size': 0.45,
+                    'color_texture': self.preloaddata['buoy_tex'],
+                    'reflection': 'powerup',
+                    'reflection_scale': (0.5, 0.95, 1.2),
+                    'gravity_scale': 0.0,
+                    'damping': 1.8,
+                    'density': 2.5,
+                    'materials': [shared.object_material, obs_mat],
+                },
+            )
+            buoys.append((buoy, bpos))
+
+        # Restrained sky boundary markers so arena limits stay readable.
+        for cx in (-35.2, 35.2):
+            for cy in (5.2, 28.5):
+                bs.newnode(
+                    'locator',
+                    attrs={
+                        'shape': 'circleOutline',
+                        'position': (cx, cy, _SKY_PLANE_Z),
+                        'color': (0.62, 0.78, 0.95),
+                        'opacity': 0.32,
+                        'size': [1.05],
+                        'draw_beauty': True,
+                        'drawShadow': False,
+                        'additive': True,
+                    },
+                )
+
+        activity.customdata['bsm_sky_engine'] = {
+            'tick': 0,
+            'portal_cd': [],
+            'boost_cd': [],
+            'updraft_nodes': [],
+            'buoys': buoys,
+            'portal_fx': [pfx_a, pfx_b],
+            'boost_fx': boost_fx,
+            'thermal_fx': thermal_fx,
+            'mats': (pmat_a, pmat_b, up_mat, boost_mat),
+        }
+        self._sky_timer: bs.Timer | None = bs.Timer(
+            0.06, bs.WeakCallStrict(self._sky_tick), repeat=True
+        )
+
         gnode = activity.globalsnode
         gnode.happy_thoughts_mode = True
         gnode.shadow_offset = (0.0, 8.0, 5.0)
-        gnode.tint = (1.10, 1.14, 1.24)
-        gnode.ambient_color = (1.10, 1.14, 1.24)
-        gnode.vignette_outer = (0.56, 0.58, 0.68)
-        gnode.vignette_inner = (0.95, 0.95, 0.96)
+        gnode.shadow_range = (2.0, 5.0, 24.0, 32.0)
+        gnode.tint = (1.08, 1.12, 1.24)
+        gnode.ambient_color = (1.08, 1.12, 1.24)
+        gnode.vignette_outer = (0.54, 0.58, 0.68)
+        gnode.vignette_inner = (0.95, 0.95, 0.97)
         gnode.vr_near_clip = 1.0
         self.is_flying = True
 
