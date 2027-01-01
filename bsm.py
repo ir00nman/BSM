@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '3.7'
+BSM_VERSION = '3.8'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -109,8 +109,8 @@ MAX_STORED = 3000  # Предел заряда (1000 = полное здоров
 BOMB_RADIUS_MULT = 1.6  # Радиус бонусного взрыва относительно обычного.
 PLAYERS_ONLY = True  # Только игроки (боты щит не используют).
 SHOW_HINT = True  # Подсказка про щит в начале каждой игры.
-FX_STRENGTH = 1.0  # Сила вспышек, света и тряски камеры (1.0 = максимум).
-FLASH_STRENGTH = 0.88  # Яркость вспышек (насыщенно и красочно).
+FX_STRENGTH = 0.65  # Сила искажений и тряски камеры (выразительно, без перегруза).
+FLASH_STRENGTH = 0.42  # Яркость вспышек (насыщенно, без выжигания в белый).
 FROST_RADIUS_MULT = 1.0  # Радиус морозной волны: во столько раз больше
 #                          радиуса взрыва заряженной ледяной бомбы.
 FROST_TIME = 5.0  # Сколько секунд держится заморозка от волны.
@@ -237,9 +237,9 @@ _punch_bonus: list[dict | None] = [None]
 _blast_bonus: dict[bs.Node, list[dict]] = {}
 
 _TICK = 0.03
-_ICE = (0.38, 1.38, 1.92)
-_SUPERMINE_COL = (1.9, 0.45, 0.16)
-_SLIME_300 = (0.45, 1.9, 0.25)
+_ICE = (0.28, 0.72, 1.0)
+_SUPERMINE_COL = (0.98, 0.34, 0.10)
+_SLIME_300 = (0.34, 0.90, 0.16)
 
 _orig_bomb_handle_impact: Any = None
 _orig_bomb_handlemessage: Any = None
@@ -252,7 +252,7 @@ _orig_on_move: Any = None
 _orig_on_move_up_down: Any = None
 _orig_on_move_left_right: Any = None
 
-_SLIME = (0.42, 1.75, 0.32)  # Tentacle color (vivid neon slime green).
+_SLIME = (0.26, 0.82, 0.18)  # Tentacle color (rich organic slime green).
 
 # Built-in fallback names if custom .ogg files cannot be written to disk.
 _CLASSIC_FALLBACK = {
@@ -499,8 +499,8 @@ def _bright(color: Sequence[float], scale: float = 1.0) -> tuple:
     return tuple(c / peak * scale for c in rgb)
 
 
-def _clamp_hdr(color: Sequence[float], max_peak: float = 1.8) -> tuple:
-    """Keep caller color saturated, scaling down only if peak > max_peak."""
+def _clamp_hdr(color: Sequence[float], max_peak: float = 1.0) -> tuple:
+    """Keep caller color intact, scaling down only if peak exceeds max_peak."""
     rgb = [max(0.0, float(c)) for c in color[:3]]
     peak = max(rgb)
     if peak > max_peak and peak > 0.0:
@@ -508,343 +508,23 @@ def _clamp_hdr(color: Sequence[float], max_peak: float = 1.8) -> tuple:
     return tuple(rgb)
 
 
-def _hsv(h: float, s: float = 1.0, v: float = 1.5) -> tuple[float, float, float]:
-    """Vivid HSV -> RGB (supports HDR v > 1.0 without washing to white)."""
-    h = h % 1.0
-    i = int(h * 6.0)
-    f = h * 6.0 - i
-    p = v * (1.0 - s)
-    q = v * (1.0 - f * s)
-    t = v * (1.0 - (1.0 - f) * s)
-    i %= 6
-    if i == 0:
-        return (v, t, p)
-    if i == 1:
-        return (q, v, p)
-    if i == 2:
-        return (p, v, t)
-    if i == 3:
-        return (p, q, v)
-    if i == 4:
-        return (t, p, v)
-    return (v, p, q)
-
-
-def _rgb_to_hue(color: Sequence[float]) -> float:
-    r, g, b = max(0.0, float(color[0])), max(0.0, float(color[1])), max(0.0, float(color[2]))
-    hi, lo = max(r, g, b), min(r, g, b)
-    d = hi - lo
-    if d < 1e-4:
-        return 0.55  # Neutral skins burst in electric cyan/magenta/gold.
-    if hi == r:
-        return ((g - b) / d) % 6.0 / 6.0
-    if hi == g:
-        return ((b - r) / d + 2.0) / 6.0
-    return ((r - g) / d + 4.0) / 6.0
-
-
-def _triad(color: Sequence[float], peak: float = 1.65) -> tuple[tuple, tuple, tuple]:
-    """Three vivid split-triadic neon hues anchored on `color`."""
-    h = _rgb_to_hue(color)
-    return (_hsv(h, 0.92, peak), _hsv(h + 0.28, 0.96, peak),
-            _hsv(h + 0.64, 0.94, peak))
-
-
-def _prism_color(phase: float, peak: float = 1.7) -> tuple[float, float, float]:
-    """Smooth saturated rainbow color cycling over phase."""
-    return _hsv(phase, 0.96, peak)
-
-
-def _flash(
-    pos: Sequence[float],
-    color: Sequence[float],
-    size: float,
-    light_radius: float,
-    intensity: float,
-    duration: float = 0.28,
-) -> None:
-    """A vivid colored flash + volumetric light burst illuminating smoke."""
-    intensity *= FLASH_STRENGTH
-    vcol = _clamp_hdr(color, 1.85)
-    flash = bs.newnode(
-        'flash', attrs={'position': pos, 'size': size, 'color': vcol}
-    )
-    bs.timer(0.11, bs.CallStrict(_safe_del, flash))
-    light = bs.newnode(
-        'light',
-        attrs={
-            'position': pos,
-            'color': vcol,
-            'radius': light_radius * 1.15,
-            'height_attenuated': False,
-            'lights_volumes': True,
-            'volume_intensity_scale': 1.0,
-        },
-    )
-    bs.animate(light, 'intensity', {0: min(2.2, intensity), duration: 0.0})
-    bs.timer(duration + 0.05, bs.CallStrict(_safe_del, light))
-
-
-def _ring(
-    pos: Sequence[float],
-    color: Sequence[float],
-    size: float,
-    duration: float,
-    owner: bs.Node | None = None,
-    peak_opacity: float = 0.78,
-    delay: float = 0.0,
-    start_size: float = 0.25,
-    beauty: bool = False,
-    additive: bool = True,
-) -> None:
-    """An expanding vivid neon ring that fades out."""
-    vcol = _clamp_hdr(color, 1.85)
-    ring = bs.newnode(
-        'locator',
-        owner=owner,
-        attrs={
-            'shape': 'circleOutline',
-            'position': pos,
-            'color': vcol,
-            'opacity': 0.0 if delay > 0.0 else peak_opacity,
-            'draw_beauty': beauty,
-            'additive': additive,
-        },
-    )
-    if delay > 0.0:
-        bs.animate_array(ring, 'size', 1, {0.0: [start_size], delay: [start_size], delay + duration: [size]})
-        bs.animate(ring, 'opacity', {0.0: 0.0, delay: peak_opacity, delay + duration: 0.0})
+def _heat_color(speed: float, peak: float = 0.96) -> tuple[float, float, float]:
+    """Blackbody speed ramp for impact ping-pong: pale -> gold -> orange -> crimson."""
+    frac = max(0.0, min(1.0, (speed - IMPACT_SPEED) / max(DEFLECT_MAX_SPEED - IMPACT_SPEED, 1.0)))
+    if frac < 0.35:
+        t = frac / 0.35
+        rgb = (0.95, 0.92 - 0.16 * t, 0.82 - 0.54 * t)
+    elif frac < 0.72:
+        t = (frac - 0.35) / 0.37
+        rgb = (1.0, 0.76 - 0.36 * t, 0.28 - 0.18 * t)
     else:
-        bs.animate_array(ring, 'size', 1, {0.0: [start_size], duration: [size]})
-        bs.animate(ring, 'opacity', {0.0: peak_opacity, duration * 0.65: peak_opacity * 0.65, duration: 0.0})
-    bs.timer(delay + duration + 0.06, bs.CallStrict(_safe_del, ring))
+        t = (frac - 0.72) / 0.28
+        rgb = (1.0, 0.40 - 0.24 * t, 0.10 + 0.04 * t)
+    return _clamp_hdr((rgb[0] * peak, rgb[1] * peak, rgb[2] * peak), peak)
 
 
-def _confetti_sparks(
-    pos: Sequence[float],
-    count: int = 12,
-    radius: float = 2.6,
-    duration: float = 0.45,
-    colors: Sequence[Sequence[float]] | None = None,
-    lift: float = 2.2,
-    dot_size: float = 0.26,
-) -> None:
-    """True multi-color glowing orbs arcing outward via C++ combine nodes."""
-    pal = colors or [_prism_color(i / max(count, 1), 1.85) for i in range(count)]
-    base_ang = random.uniform(0.0, 2.0 * math.pi)
-    for i in range(count):
-        ang = base_ang + 2.0 * math.pi * i / max(count, 1) + random.uniform(-0.18, 0.18)
-        r = radius * random.uniform(0.65, 1.32)
-        h = lift * random.uniform(0.35, 1.35)
-        col = _clamp_hdr(pal[i % len(pal)], 1.9)
-        dot = bs.newnode(
-            'locator',
-            attrs={
-                'shape': 'circle',
-                'color': col,
-                'opacity': 0.92,
-                'size': [dot_size * random.uniform(0.75, 1.35)],
-                'draw_beauty': False,
-                'additive': True,
-            },
-        )
-        comb = bs.newnode('combine', owner=dot, attrs={'size': 3})
-        comb.connectattr('output', dot, 'position')
-        end_x = pos[0] + math.cos(ang) * r
-        end_z = pos[2] + math.sin(ang) * r
-        bs.animate(comb, 'input0', {0.0: pos[0], duration: end_x})
-        bs.animate(comb, 'input1', {
-            0.0: pos[1] + 0.15,
-            duration * 0.42: pos[1] + h,
-            duration: pos[1] + h * 0.25,
-        })
-        bs.animate(comb, 'input2', {0.0: pos[2], duration: end_z})
-        bs.animate(dot, 'opacity', {0.0: 0.95, duration * 0.65: 0.75, duration: 0.0})
-        bs.animate_array(dot, 'size', 1, {
-            0.0: [dot_size * 1.2],
-            duration * 0.35: [dot_size * 1.4],
-            duration: [0.05],
-        })
-        bs.timer(duration + 0.06, bs.CallStrict(_safe_del, dot))
-
-
-def _pillar(
-    pos: Sequence[float],
-    color: Sequence[float],
-    height: float = 6.5,
-    width: float = 2.1,
-    rings: int = 6,
-    duration: float = 0.55,
-    secondary: Sequence[float] | None = None,
-) -> None:
-    """Vertical neon energy column of rising stacked additive rings + dust."""
-    c1, c2, _ = _triad(color, 1.75)
-    alt = _clamp_hdr(secondary, 1.8) if secondary is not None else c2
-    _ring(pos, c1, width * 2.1, duration * 0.85, peak_opacity=0.88)
-    for i in range(rings):
-        frac = i / max(rings - 1, 1)
-        col = c1 if i % 2 == 0 else alt
-        ring = bs.newnode(
-            'locator',
-            attrs={
-                'shape': 'circleOutline',
-                'color': col,
-                'opacity': 0.82,
-                'draw_beauty': False,
-                'additive': True,
-            },
-        )
-        comb = bs.newnode('combine', owner=ring, attrs={'size': 3})
-        comb.connectattr('output', ring, 'position')
-        y0 = pos[1] + 0.2 + frac * height * 0.45
-        y1 = pos[1] + height * (0.55 + 0.55 * frac)
-        d = duration * (0.72 + 0.35 * frac)
-        comb.input0 = pos[0]
-        comb.input2 = pos[2]
-        bs.animate(comb, 'input1', {0.0: y0, d: y1})
-        w = width * (1.15 - 0.38 * frac)
-        bs.animate_array(ring, 'size', 1, {0.0: [w * 0.35], 0.10: [w], d: [w * 1.45]})
-        bs.animate(ring, 'opacity', {0.0: 0.0, 0.04: 0.82, d: 0.0})
-        bs.timer(d + 0.06, bs.CallStrict(_safe_del, ring))
-    try:
-        bs.emitfx(position=(pos[0], pos[1] + 0.4, pos[2]),
-                  velocity=(0.0, height * 1.8, 0.0),
-                  count=16, scale=0.85, spread=0.22, emit_type='fairydust')
-    except Exception:
-        pass
-    bs.emitfx(position=(pos[0], pos[1] + 0.2, pos[2]),
-              velocity=(0.0, height * 1.6, 0.0),
-              count=26, scale=0.9, spread=0.25, chunk_type='spark')
-
-
-def _prism_burst(
-    pos: Sequence[float],
-    base_col: Sequence[float],
-    radius: float = 4.5,
-    duration: float = 0.42,
-    rings: int = 3,
-    fairydust: bool = True,
-    confetti: int = 8,
-    smoke: bool = True,
-) -> None:
-    """Layered triadic neon shockwave + volumetric colored smoke + dust."""
-    c1, c2, c3 = _triad(base_col, 1.8)
-    pal = (c1, c2, c3)
-    for i in range(rings):
-        _ring(
-            pos,
-            pal[i % 3],
-            radius * (1.0 + 0.22 * i),
-            duration * (0.85 + 0.16 * i),
-            peak_opacity=max(0.45, 0.88 - 0.14 * i),
-            delay=0.045 * i,
-        )
-    # Volumetric light pair so smoke billows glow in neon contrast!
-    for idx, off in enumerate(((-0.55, 0.4, 0.0), (0.55, 0.65, 0.0))):
-        lpos = (pos[0] + off[0], pos[1] + off[1], pos[2] + off[2])
-        lt = bs.newnode(
-            'light',
-            attrs={
-                'position': lpos,
-                'color': pal[idx + 1 if idx + 1 < 3 else 0],
-                'radius': max(1.6, radius * 0.52),
-                'height_attenuated': False,
-                'lights_volumes': True,
-                'volume_intensity_scale': 1.0,
-            },
-        )
-        bs.animate(lt, 'intensity', {0.0: 1.55, duration * 1.4: 0.0})
-        bs.timer(duration * 1.4 + 0.08, bs.CallStrict(_safe_del, lt))
-    if smoke:
-        bs.emitfx(position=pos, velocity=(0.0, 2.2, 0.0), count=3,
-                  emit_type='tendrils', tendril_type='thin_smoke')
-    if fairydust:
-        try:
-            bs.emitfx(position=pos, velocity=(0.0, 4.5, 0.0),
-                      count=14, scale=0.95, spread=radius * 0.35,
-                      emit_type='fairydust')
-        except Exception:
-            pass
-    bs.emitfx(position=pos, emit_type='distortion',
-              spread=min(6.0, radius * 0.65))
-    if confetti > 0:
-        _confetti_sparks(pos, count=confetti, radius=radius * 0.62,
-                         duration=duration * 1.05, colors=pal)
-
-
-def _starburst(
-    pos: Sequence[float],
-    color: Sequence[float],
-    rays: int = 12,
-    speed: float = 14.0,
-    scale: float = 0.85,
-    chunk: str = 'spark',
-    fairydust: bool = True,
-) -> None:
-    """Clean 3D firework starburst of crisp directional streaks."""
-    base = random.uniform(0.0, 2.0 * math.pi)
-    for i in range(rays):
-        ang = base + 2.0 * math.pi * i / max(rays, 1)
-        elev = 0.25 + 0.38 * ((i % 3) - 1)
-        vx, vy, vz = math.cos(ang) * speed, elev * speed, math.sin(ang) * speed
-        bs.emitfx(position=pos, velocity=(vx, vy, vz), count=3,
-                  scale=scale, spread=0.04, chunk_type=chunk)
-    if fairydust:
-        try:
-            bs.emitfx(position=pos, velocity=(0.0, 3.0, 0.0),
-                      count=rays, scale=scale * 0.95, spread=speed * 0.14,
-                      emit_type='fairydust')
-        except Exception:
-            pass
-
-
-def _rainbow_explosion(
-    pos: Sequence[float],
-    radius: float,
-    base_col: Sequence[float],
-    plumes: int = 3,
-    big: bool = False,
-) -> None:
-    """Core vivid explosion + staggered triadic colored satellite blossoms."""
-    c1, c2, c3 = _triad(base_col, 1.8)
-    core = bs.newnode(
-        'explosion',
-        attrs={'position': pos, 'radius': radius, 'color': c1, 'big': big},
-    )
-    bs.timer(1.5, bs.CallStrict(_safe_del, core))
-    base_ang = random.uniform(0.0, 2.0 * math.pi)
-    for i in range(plumes):
-        ang = base_ang + 2.0 * math.pi * i / max(plumes, 1)
-        dist = radius * random.uniform(0.45, 0.72)
-        ppos = (pos[0] + math.cos(ang) * dist,
-                pos[1] + random.uniform(0.1, 0.65),
-                pos[2] + math.sin(ang) * dist)
-        pcol = c2 if i % 2 == 0 else c3
-        delay = 0.04 + 0.045 * i
-        def _spawn(ep: tuple = ppos, ec: tuple = pcol, er: float = radius * 0.62) -> None:
-            ex = bs.newnode(
-                'explosion',
-                attrs={'position': ep, 'radius': er, 'color': ec, 'big': False},
-            )
-            bs.timer(1.1, bs.CallStrict(_safe_del, ex))
-            lt = bs.newnode(
-                'light',
-                attrs={
-                    'position': ep,
-                    'color': ec,
-                    'radius': max(1.5, er * 1.1),
-                    'height_attenuated': False,
-                    'lights_volumes': True,
-                    'volume_intensity_scale': 1.0,
-                },
-            )
-            bs.animate(lt, 'intensity', {0.0: 1.5, 0.45: 0.0})
-            bs.timer(0.5, bs.CallStrict(_safe_del, lt))
-        bs.timer(delay, _spawn)
-
-
-def _chroma_pulse(tint_mult: Sequence[float], duration: float = 0.16) -> None:
-    """Safe non-destructive world-tint flash respecting nuke/impact/panda."""
+def _tint_nudge(tint_mult: Sequence[float], duration: float = 0.14) -> None:
+    """Subtle non-destructive world-tint nudge (clamped 0.78..1.12)."""
     activity = bs.getactivity(doraise=False)
     if activity is None:
         return
@@ -858,10 +538,9 @@ def _chroma_pulse(tint_mult: Sequence[float], duration: float = 0.16) -> None:
         orig = gs['chroma_orig']
         token = object()
         gs['chroma_token'] = token
-        gnode.tint = (
-            max(0.25, min(2.2, orig[0] * tint_mult[0])),
-            max(0.25, min(2.2, orig[1] * tint_mult[1])),
-            max(0.25, min(2.2, orig[2] * tint_mult[2])),
+        gnode.tint = tuple(
+            orig[k] * max(0.78, min(1.12, float(tint_mult[k])))
+            for k in range(3)
         )
         act_ref = weakref.ref(activity)
 
@@ -886,6 +565,101 @@ def _chroma_pulse(tint_mult: Sequence[float], duration: float = 0.16) -> None:
         bs.timer(duration, _restore)
     except Exception:
         pass
+
+
+def _flash(
+    pos: Sequence[float],
+    color: Sequence[float],
+    size: float,
+    light_radius: float,
+    intensity: float,
+    duration: float = 0.22,
+) -> None:
+    """Crisp saturated flash + tight volumetric tint light (no white glare)."""
+    size *= 0.72
+    light_radius *= 0.78
+    intensity = min(0.78, intensity * FLASH_STRENGTH)
+    color = _clamp_hdr(color, 1.0)
+    flash = bs.newnode(
+        'flash', attrs={'position': pos, 'size': size, 'color': color}
+    )
+    bs.timer(0.07, bs.CallStrict(_safe_del, flash))
+    light = bs.newnode(
+        'light',
+        attrs={
+            'position': pos,
+            'color': color,
+            'radius': light_radius,
+            'height_attenuated': False,
+            'lights_volumes': True,
+            'volume_intensity_scale': 0.34,
+        },
+    )
+    bs.animate(light, 'intensity', {0: intensity, duration: 0.0})
+    bs.timer(duration + 0.05, bs.CallStrict(_safe_del, light))
+
+
+def _ring(
+    pos: Sequence[float],
+    color: Sequence[float],
+    size: float,
+    duration: float,
+    owner: bs.Node | None = None,
+    peak_opacity: float = 0.46,
+    delay: float = 0.0,
+    start_size: float = 0.22,
+    beauty: bool = False,
+    additive: bool = True,
+) -> None:
+    """A crisp expanding ring with controlled opacity (never washes out)."""
+    vcol = _clamp_hdr(color, 1.0)
+    ring = bs.newnode(
+        'locator',
+        owner=owner,
+        attrs={
+            'shape': 'circleOutline',
+            'position': pos,
+            'color': vcol,
+            'opacity': 0.0 if delay > 0.0 else peak_opacity,
+            'draw_beauty': beauty,
+            'additive': additive,
+        },
+    )
+    if delay > 0.0:
+        bs.animate_array(
+            ring, 'size', 1,
+            {0.0: [start_size], delay: [start_size], delay + duration: [size]},
+        )
+        bs.animate(
+            ring, 'opacity',
+            {0.0: 0.0, delay: peak_opacity, delay + duration: 0.0},
+        )
+    else:
+        bs.animate_array(ring, 'size', 1, {0.0: [start_size], duration: [size]})
+        bs.animate(
+            ring, 'opacity',
+            {0.0: peak_opacity, duration * 0.6: peak_opacity * 0.65,
+             duration: 0.0},
+        )
+    bs.timer(delay + duration + 0.05, bs.CallStrict(_safe_del, ring))
+
+
+def _dark_ring(
+    pos: Sequence[float],
+    color: Sequence[float],
+    size: float,
+    duration: float,
+    owner: bs.Node | None = None,
+    peak_opacity: float = 0.66,
+    delay: float = 0.0,
+    start_size: float = 0.22,
+) -> None:
+    """Opaque graphic contrast ring (additive=False) — sharp silhouette, zero glare."""
+    _ring(
+        pos, color, size, duration, owner=owner,
+        peak_opacity=peak_opacity, delay=delay, start_size=start_size,
+        beauty=True, additive=False,
+    )
 
 
 def _popup_text(
@@ -995,23 +769,23 @@ def _activate_shield(spaz: Spaz) -> None:
     spaz._ab_shield_start = bs.time()
     spaz._ab_shield_end = bs.time() + SHIELD_TIME
 
-    # Energy bubble in vibrant skin color: snaps out, pulses, ripples.
-    c1, c2, c3 = _triad(col, 1.8)
+    # Crisp saturated shield bubble in fighter's skin color.
+    scol = _clamp_hdr(_bright(col, 0.96), 1.0)
     shield = bs.newnode(
-        'shield', owner=node, attrs={'color': c1, 'radius': 0.2, 'hurt': 0.2}
+        'shield', owner=node, attrs={'color': scol, 'radius': 0.2, 'hurt': 0.15}
     )
     node.connectattr('position_center', shield, 'position')
     bs.animate(
         shield,
         'radius',
-        {0: 0.2, 0.05: 1.85, 0.11: 1.42, SHIELD_TIME: 1.52},
+        {0: 0.2, 0.05: 1.62, 0.1: 1.36, SHIELD_TIME: 1.4},
     )
     spaz._ab_shield_node = shield
 
-    _flash(pos, c1, 1.15, 1.5, 1.75, duration=SHIELD_TIME)
-    _prism_burst(node.position, c1, radius=3.6, duration=0.34,
-                 rings=2, confetti=6, smoke=False)
-    _sparks(pos, 22, spread=0.55, scale=0.75)
+    _flash(pos, scol, 0.65, 0.85, 0.95, duration=SHIELD_TIME)
+    _dark_ring(node.position, tuple(c * 0.45 for c in scol), 3.1, 0.28, owner=node, peak_opacity=0.58)
+    _ring(node.position, scol, 2.8, 0.26, owner=node, peak_opacity=0.45)
+    _sparks(pos, 12, spread=0.42, scale=0.58)
     _snd('bsm_shield_up', 0.95, pos)
 
     spaz._ab_shield_timer = bs.Timer(
@@ -1078,16 +852,14 @@ def _break_shield(spaz: Spaz) -> None:
     if not node:
         return
     col = _color(spaz)
-    c1, c2, c3 = _triad(col, 1.85)
-    shard_col = (1.85, 0.35, 0.48)
+    shard_col = (0.95, 0.24, 0.16)
+    dark_col = (0.48, 0.10, 0.08)
     pos = node.position_center
-    _flash(pos, (1.85, 0.38, 0.32), 1.35, 2.2, 2.0, 0.32)
-    _prism_burst(node.position, shard_col, radius=4.8, duration=0.36,
-                 rings=3, confetti=12, smoke=True)
-    _pillar(node.position, shard_col, height=5.8, width=1.6, rings=5,
-            duration=0.42, secondary=c3)
-    _chroma_pulse((1.36, 0.68, 0.78), 0.16)
-    # Jagged cracked double ring expanding sharply around the shattered shield.
+    _flash(pos, shard_col, 0.72, 1.0, 1.1, 0.22)
+    _dark_ring(node.position, dark_col, 3.8, 0.30, owner=node, peak_opacity=0.72)
+    _ring(node.position, shard_col, 3.2, 0.24, owner=node, peak_opacity=0.50)
+    _tint_nudge((1.10, 0.88, 0.88), 0.14)
+    # Jagged cracked ring splitting apart around the shattered shield.
     crack = bs.newnode(
         'locator',
         owner=node,
@@ -1095,9 +867,9 @@ def _break_shield(spaz: Spaz) -> None:
             'shape': 'circleOutline',
             'position': node.position,
             'color': shard_col,
-            'opacity': 0.95,
+            'opacity': 0.82,
             'draw_beauty': True,
-            'additive': True,
+            'additive': False,
         },
     )
     node.connectattr('position', crack, 'position')
@@ -1105,26 +877,26 @@ def _break_shield(spaz: Spaz) -> None:
         crack,
         'size',
         1,
-        {0: [1.3], 0.05: [2.2], 0.10: [1.6], 0.16: [2.9], 0.26: [3.4]},
+        {0: [1.2], 0.05: [1.75], 0.10: [1.45], 0.16: [2.2], 0.24: [2.6]},
     )
-    bs.animate(crack, 'opacity', {0: 0.95, 0.16: 0.65, 0.26: 0.0})
-    bs.timer(0.29, bs.CallStrict(_safe_del, crack))
-    # Sharp crown of 20 shield shards exploding outward.
-    for i in range(20):
-        ang = 2.0 * math.pi * i / 20.0 + random.uniform(-0.1, 0.1)
-        spd = 7.5 + (1.8 if i % 2 == 0 else -0.8)
+    bs.animate(crack, 'opacity', {0: 0.82, 0.16: 0.50, 0.24: 0.0})
+    bs.timer(0.27, bs.CallStrict(_safe_del, crack))
+    # Sharp armor shards exploding radially outward (glass + metal + sparks).
+    for i in range(16):
+        ang = 2.0 * math.pi * i / 16.0 + random.uniform(-0.1, 0.1)
+        spd = 6.8 + (1.4 if i % 2 == 0 else -0.7)
         bs.emitfx(
             position=pos,
-            velocity=(math.cos(ang) * spd, 2.8 + (1.1 if i % 2 else 0.0),
+            velocity=(math.cos(ang) * spd, 2.4 + (0.8 if i % 2 else 0.0),
                       math.sin(ang) * spd),
             count=2,
-            scale=0.82,
+            scale=0.72,
             spread=0.14,
-            chunk_type=('spark', 'ice', 'splinter')[i % 3],
+            chunk_type=('ice', 'metal', 'spark')[i % 3],
         )
-    _sparks(pos, 26, spread=0.9, scale=0.95)
+    _sparks(pos, 16, spread=0.7, scale=0.78)
     _snd('bsm_shield_break', 1.0, pos)
-    _popup_text('НЕ СПАРИРОВАТЬ!', node.position, (1.0, 0.28, 0.35), big=True)
+    _popup_text('НЕ СПАРИРОВАТЬ!', node.position, (1.0, 0.30, 0.20))
 
 
 def _calc_damage(spaz: Spaz, msg: bs.HitMessage) -> float:
@@ -1205,21 +977,30 @@ def _absorb_hit(spaz: Spaz, msg: bs.HitMessage) -> None:
 
     shield = spaz._ab_shield_node
     if shield:
-        bs.animate(shield, 'radius', {0: 2.05, 0.09: 1.44})
+        bs.animate(shield, 'radius', {0: 1.78, 0.08: 1.38})
         try:
-            bs.animate(shield, 'hurt', {0: 0.9, 0.16: 0.15})
+            bs.animate(shield, 'hurt', {0: 0.82, 0.16: 0.12})
         except Exception:
             pass
 
-    _flash(hitpos, hot, 0.75 + min(1.0, damage / 700.0), 1.8, 1.95, 0.3)
-    _prism_burst(node.position, hot, radius=4.2 + min(1.8, damage / 800.0),
-                 duration=0.35, rings=3, confetti=min(14, 6 + int(damage / 180.0)),
-                 smoke=False)
-    _sparks(hitpos, min(55, 22 + int(damage * 0.045)), spread=0.95, scale=0.98)
-    _shake(0.95)
+    scol = _clamp_hdr(_bright(col, 0.98), 1.0)
+    _flash(hitpos, scol, 0.50 + min(0.55, damage / 1100.0), 1.05, 1.15, 0.22)
+    _dark_ring(node.position, tuple(c * 0.42 for c in scol), 3.7, 0.30, owner=node, peak_opacity=0.62)
+    _ring(node.position, scol, 3.3, 0.26, owner=node, peak_opacity=0.46)
+    # Rebound sparks directed back along the incoming hit normal.
+    if msg.force_direction is not None:
+        rdir = (-msg.force_direction[0], max(0.25, -msg.force_direction[1]),
+                -msg.force_direction[2])
+        bs.emitfx(position=hitpos, velocity=tuple(c * 6.5 for c in rdir),
+                  count=min(30, 12 + int(damage * 0.025)), scale=0.78,
+                  spread=0.45, chunk_type='spark')
+    else:
+        _sparks(hitpos, min(32, 12 + int(damage * 0.025)), spread=0.75, scale=0.82)
+    bs.emitfx(position=hitpos, emit_type='distortion', spread=0.75 * FX_STRENGTH)
+    _shake(0.65)
     _snd('bsm_shield_parry', 1.0 if first else 0.72, hitpos)
     if first:
-        _popup_text('БЛОК!', node.position, hot, big=True)
+        _popup_text('БЛОК!', node.position, scol, big=True)
 
 
 # --------------------------------- Charge ---------------------------------
@@ -1230,13 +1011,9 @@ def _add_charge(spaz: Spaz, amount: float) -> None:
     node = spaz.node
     col = _color(spaz)
     _snd('bsm_shield_charge', 0.9, node.position)
-    _flash(node.position_center, _bright(col, 1.6), 1.35, 1.8, 1.7, 0.38)
-    _prism_burst(node.position, col, radius=4.6, duration=0.38,
-                 rings=3, confetti=10 if spaz._ab_stored >= 2000.0 else 6,
-                 smoke=True)
-    if spaz._ab_stored >= MAX_CHARGE_TRIGGER:
-        _pillar(node.position, col, height=7.2, width=1.9, rings=6, duration=0.52)
-        _chroma_pulse((1.22, 1.12, 1.34), 0.16)
+    _flash(node.position_center, _clamp_hdr(_bright(col, 0.95), 1.0), 0.72, 0.95, 0.95, 0.28)
+    _dark_ring(node.position, tuple(c * 0.42 for c in _clamp_hdr(col, 1.0)), 3.2, 0.30, peak_opacity=0.60)
+    _ring(node.position, _clamp_hdr(col, 1.0), 2.8, 0.26, peak_opacity=0.42)
     _start_glow(spaz)
     spaz._ab_charge_timer = bs.Timer(
         CHARGE_TIME, _wcall(_charge_expired, spaz)
@@ -1244,10 +1021,10 @@ def _add_charge(spaz: Spaz, amount: float) -> None:
 
 
 def _start_glow(spaz: Spaz) -> None:
-    """Vibrant anime power-up aura with rainbow satellites at 300%."""
+    """Clean, readable fighter-color charge aura (tier-encoded satellites)."""
     node = spaz.node
-    col = _color(spaz)
-    c1, c2, c3 = _triad(col, 1.75)
+    col = _clamp_hdr(_bright(_color(spaz), 0.95), 1.0)
+    dark_col = tuple(c * 0.40 for c in col)
     stored = float(spaz._ab_stored)
     level = min(3.0, stored / 1000.0)
     is_300 = stored >= MAX_CHARGE_TRIGGER
@@ -1257,95 +1034,90 @@ def _start_glow(spaz: Spaz) -> None:
         'light',
         owner=node,
         attrs={
-            'color': c1,
-            'radius': 0.35 + 0.16 * level,
+            'color': col,
+            'radius': 0.22 + 0.06 * min(level, 2.0),
             'height_attenuated': False,
             'lights_volumes': True,
-            'volume_intensity_scale': 0.9,
+            'volume_intensity_scale': 0.35,
         },
     )
     node.connectattr('position_center', light, 'position')
-    lo = 0.25 + 0.10 * min(level, 2.0)
-    hi = 0.55 + 0.22 * min(level, 2.0)
-    bs.animate(light, 'intensity', {0: lo, 0.25: hi, 0.5: lo}, loop=True)
+    lo = 0.14 + 0.04 * min(level, 2.0)
+    hi = 0.26 + 0.06 * min(level, 2.0)
+    bs.animate(light, 'intensity', {0: lo, 0.32: hi, 0.64: lo}, loop=True)
 
-    # Outer breathing rune ground halo + counter-pulsing inner ring.
+    # Crisp dark-inked floor ring + subtle gold rim at 300%.
     halo = bs.newnode(
         'locator',
         owner=node,
         attrs={
             'shape': 'circleOutline',
-            'color': c1,
-            'opacity': 0.58 if is_300 else 0.40,
-            'draw_beauty': False,
-            'additive': True,
+            'color': (0.98, 0.78, 0.24) if is_300 else col,
+            'opacity': 0.56 if is_300 else 0.40,
+            'draw_beauty': True,
+            'additive': False,
         },
     )
     node.connectattr('position', halo, 'position')
     bs.animate_array(
         halo, 'size', 1,
-        {0: [1.1 + 0.25 * min(level, 2.0)], 0.28: [1.65 + 0.35 * min(level, 2.0)],
-         0.56: [1.1 + 0.25 * min(level, 2.0)]},
+        {0: [0.95 + 0.12 * min(level, 2.0)], 0.35: [1.22 + 0.15 * min(level, 2.0)],
+         0.70: [0.95 + 0.12 * min(level, 2.0)]},
         loop=True,
     )
-    halo2 = bs.newnode(
+    halo_fill = bs.newnode(
         'locator',
         owner=node,
         attrs={
             'shape': 'circle',
-            'color': c2 if stored >= 1000.0 else c1,
-            'opacity': 0.24 if is_300 else 0.16,
+            'color': dark_col,
+            'opacity': 0.24 if is_300 else 0.15,
             'draw_beauty': False,
-            'additive': True,
+            'additive': False,
         },
     )
-    node.connectattr('position', halo2, 'position')
+    node.connectattr('position', halo_fill, 'position')
     bs.animate_array(
-        halo2, 'size', 1, {0: [0.95], 0.28: [1.32], 0.56: [0.95]}, loop=True
+        halo_fill, 'size', 1, {0: [0.85], 0.35: [1.05], 0.70: [0.85]}, loop=True
     )
 
-    # Orbiting neon satellites: 1 (<100%), 2 (100%), 4 (200%), 6 rainbow (300%).
+    # Belt satellites: dim dot (<100%), 1 (100%), 2 (200%), 3 gold-rimmed (300%).
     if is_300:
-        sat_count, sat_size, sat_op = 6, 0.34, 0.96
-        sat_pal = [_prism_color(i / 6.0, 1.85) for i in range(6)]
+        sat_count, sat_size, sat_op = 3, 0.28, 0.85
     elif stored >= 2000.0:
-        sat_count, sat_size, sat_op = 4, 0.30, 0.92
-        sat_pal = [c1, c2, c3, c2]
+        sat_count, sat_size, sat_op = 2, 0.25, 0.78
     elif stored >= 1000.0:
-        sat_count, sat_size, sat_op = 2, 0.28, 0.88
-        sat_pal = [c1, c2]
+        sat_count, sat_size, sat_op = 1, 0.24, 0.75
     else:
-        sat_count, sat_size, sat_op = 1, 0.20, 0.65
-        sat_pal = [c1]
+        sat_count, sat_size, sat_op = 1, 0.16, 0.48
     cpos = node.position_center
     sats: list[bs.Node] = []
     phase0 = float(getattr(spaz, '_ab_sat_phase', 0.0))
-    rad0 = 1.08 if is_300 else 0.90
     for i in range(sat_count):
         ang = phase0 + 2.0 * math.pi * i / sat_count
+        sat_col = (0.98, 0.78, 0.24) if (is_300 and i == 0) else col
         sat = bs.newnode(
             'locator',
             owner=node,
             attrs={
                 'shape': 'circle',
-                'position': (cpos[0] + math.cos(ang) * rad0, cpos[1],
-                             cpos[2] + math.sin(ang) * rad0),
-                'color': sat_pal[i % len(sat_pal)],
+                'position': (cpos[0] + math.cos(ang) * 0.88, cpos[1],
+                             cpos[2] + math.sin(ang) * 0.88),
+                'color': sat_col,
                 'opacity': sat_op,
                 'size': [sat_size],
-                'draw_beauty': False,
-                'additive': True,
+                'draw_beauty': True,
+                'additive': False,
             },
         )
         sats.append(sat)
     spaz._ab_satellites = sats
     spaz._ab_glow_tick_i = 0
 
-    # Charge counter floating over the head.
     mnode = bs.newnode(
         'math',
         owner=node,
-        attrs={'input1': (0, 1.52, 0), 'operation': 'add'},
+        attrs={'input1': (0, 1.48, 0), 'operation': 'add'},
     )
     node.connectattr('torso_position', mnode, 'input2')
     text = bs.newnode(
@@ -1357,15 +1129,15 @@ def _start_glow(spaz: Spaz) -> None:
             'h_align': 'center',
             'shadow': 1.0,
             'flatness': 1.0,
-            'color': (c1[0], c1[1], c1[2], 1.0),
+            'color': ((0.98, 0.80, 0.28, 1.0) if is_300
+                      else (col[0], col[1], col[2], 1.0)),
             'scale': 0.0,
         },
     )
     mnode.connectattr('output', text, 'position')
-    bs.animate(text, 'scale', {0: 0.0, 0.1: 0.022 if is_300 else 0.018,
-                               0.24: 0.014 if is_300 else 0.012})
+    bs.animate(text, 'scale', {0: 0.0, 0.12: 0.017, 0.25: 0.012})
 
-    spaz._ab_glow_nodes = [light, halo, halo2, mnode, text]
+    spaz._ab_glow_nodes = [light, halo, halo_fill, mnode, text]
     spaz._ab_glow_timer = bs.Timer(
         0.05, _wcall(_glow_tick, spaz), repeat=True
     )
@@ -1376,63 +1148,34 @@ def _glow_tick(spaz: Spaz) -> None:
     if not node:
         return
     pos = node.position_center
-    stored = float(getattr(spaz, '_ab_stored', 0.0))
-    is_300 = stored >= MAX_CHARGE_TRIGGER
+    is_300 = float(getattr(spaz, '_ab_stored', 0.0)) >= MAX_CHARGE_TRIGGER
     sats = getattr(spaz, '_ab_satellites', ())
-    phase = float(getattr(spaz, '_ab_sat_phase', 0.0)) + (0.28 if is_300 else 0.21)
-    spaz._ab_sat_phase = phase
     if sats:
+        phase = float(getattr(spaz, '_ab_sat_phase', 0.0)) + (0.22 if is_300 else 0.18)
+        spaz._ab_sat_phase = phase
         n_sats = len(sats)
-        rad = 1.08 if is_300 else 0.90
         for i, sat in enumerate(sats):
             if sat:
                 ang = phase + 2.0 * math.pi * i / n_sats
-                tilt = 0.34 if is_300 and i % 2 else 0.14
                 sat.position = (
-                    pos[0] + math.cos(ang) * rad,
-                    pos[1] + tilt * math.sin(phase * 1.9 + i * 1.1),
-                    pos[2] + math.sin(ang) * rad,
+                    pos[0] + math.cos(ang) * 0.88,
+                    pos[1] + 0.08 * math.sin(phase * 1.6 + i),
+                    pos[2] + math.sin(ang) * 0.88,
                 )
-                if is_300:
-                    sat.color = _prism_color(phase * 0.14 + i / n_sats, 1.85)
-    gnodes = getattr(spaz, '_ab_glow_nodes', ())
-    if is_300 and len(gnodes) >= 3:
-        pc = _prism_color(phase * 0.12, 1.75)
-        pc2 = _prism_color(phase * 0.12 + 0.35, 1.65)
-        if gnodes[0]:
-            gnodes[0].color = pc
-        if gnodes[1]:
-            gnodes[1].color = pc
-        if gnodes[2]:
-            gnodes[2].color = pc2
     tick_i = int(getattr(spaz, '_ab_glow_tick_i', 0)) + 1
     spaz._ab_glow_tick_i = tick_i
     if tick_i % 2 == 0:
         _sparks(
             (
-                pos[0] + random.uniform(-0.42, 0.42),
-                pos[1] + random.uniform(-0.35, 0.45),
-                pos[2] + random.uniform(-0.42, 0.42),
+                pos[0] + random.uniform(-0.32, 0.32),
+                pos[1] + random.uniform(-0.3, 0.4),
+                pos[2] + random.uniform(-0.32, 0.32),
             ),
-            4 if is_300 else 2,
-            vel=(0.0, 3.4 if is_300 else 2.2, 0.0),
-            spread=0.22,
-            scale=0.68 if is_300 else 0.55,
+            3 if is_300 else 2,
+            vel=(0.0, 2.5 if is_300 else 2.0, 0.0),
+            spread=0.16,
+            scale=0.58 if is_300 else 0.5,
         )
-    if stored >= 1000.0 and tick_i % (2 if is_300 else 4) == 0:
-        try:
-            bs.emitfx(
-                position=(pos[0] + random.uniform(-0.45, 0.45),
-                          pos[1] - 0.1,
-                          pos[2] + random.uniform(-0.45, 0.45)),
-                velocity=(0.0, 3.8 if is_300 else 2.6, 0.0),
-                count=2 if is_300 else 1,
-                scale=0.72 if is_300 else 0.56,
-                spread=0.18,
-                emit_type='fairydust',
-            )
-        except Exception:
-            pass
     if is_300 and tick_i % 8 == 0:
         bs.emitfx(position=pos, count=1, emit_type='tendrils',
                   tendril_type='thin_smoke')
@@ -1535,7 +1278,9 @@ def _merge_bonus(victim: Spaz, msg: bs.HitMessage, bonus: float,
 _FX_TIMERS: set = set()
 
 
-def _victim_trail(victim: bs.Node, duration: float, many: float) -> None:
+def _victim_trail(victim: bs.Node, duration: float, many: float,
+                  color: Sequence[float] = (0.95, 0.72, 0.32)) -> None:
+    """Clean kinetic comet tail colored by the attacker (no strobe)."""
     state = {'time': 0.0}
     holder: list = []
     act = bs.getactivity(doraise=False)
@@ -1546,12 +1291,12 @@ def _victim_trail(victim: bs.Node, duration: float, many: float) -> None:
             'light',
             owner=victim,
             attrs={
-                'color': _prism_color(random.random(), 1.75),
-                'radius': 0.55,
-                'intensity': 0.85,
+                'color': _clamp_hdr(color, 1.0),
+                'radius': 0.42,
+                'intensity': 0.36,
                 'height_attenuated': False,
                 'lights_volumes': True,
-                'volume_intensity_scale': 1.0,
+                'volume_intensity_scale': 0.45,
             },
         )
         victim.connectattr('position_center', tlight, 'position')
@@ -1571,19 +1316,14 @@ def _victim_trail(victim: bs.Node, duration: float, many: float) -> None:
                 stopping = True
                 return
             pos = victim.position_center
-            if tlight:
-                tlight.color = _prism_color(state['time'] * 3.8, 1.75)
-            bs.emitfx(position=pos, velocity=(0.0, 0.8, 0.0),
-                      count=max(2, int(5 * many)), scale=0.82, spread=0.22,
+            bs.emitfx(position=pos, velocity=(0.0, 0.5, 0.0),
+                      count=max(2, int(4 * many)), scale=0.68, spread=0.16,
                       chunk_type='spark')
-            try:
-                bs.emitfx(position=pos, velocity=(0.0, 0.6, 0.0),
-                          count=max(1, int(3 * many)), scale=0.72, spread=0.16,
-                          emit_type='fairydust')
-            except Exception:
-                pass
             bs.emitfx(position=pos, velocity=(0.0, 0.3, 0.0), count=1,
-                      emit_type='tendrils', tendril_type='thin_smoke')
+                      scale=0.75, spread=0.12, chunk_type='sweat')
+            if int(state['time'] / 0.03) % 2 == 0:
+                bs.emitfx(position=pos, count=1, emit_type='tendrils',
+                          tendril_type='thin_smoke')
         except Exception:
             stopping = True
         finally:
@@ -1665,19 +1405,19 @@ def _impact_frame(duration: float) -> None:
         original = (orig_tint, orig_vo, orig_vi)
         gs['if_orig'] = original
         gnode.tint = (
-            orig_tint[0] * 0.40,
-            orig_tint[1] * 0.44,
-            orig_tint[2] * 0.88,
+            orig_tint[0] * 0.52,
+            orig_tint[1] * 0.56,
+            orig_tint[2] * 0.66,
         )
         gnode.vignette_outer = (
-            orig_vo[0] * 0.48,
-            orig_vo[1] * 0.52,
-            orig_vo[2] * 0.84,
+            orig_vo[0] * 0.62,
+            orig_vo[1] * 0.68,
+            orig_vo[2] * 0.80,
         )
         gnode.vignette_inner = (
-            orig_vi[0] * 0.78,
-            orig_vi[1] * 0.80,
-            orig_vi[2] * 0.94,
+            orig_vi[0] * 0.82,
+            orig_vi[1] * 0.84,
+            orig_vi[2] * 0.90,
         )
     except Exception:
         return
@@ -1732,29 +1472,11 @@ def _release_punch_fx(spaz: Spaz, amount: float,
     fx, fy, fz = fwd
     fast = PUNCH_SPARK_SPEED * (0.7 + 0.3 * min(level, 2.0))
 
-    # Vivid prismatic impact burst + glowing vapor cone + volumetric lights.
-    c1, c2, c3 = _triad(col, 1.85)
-    _flash(center, c1, 0.7 + 0.55 * level, 1.8 + 0.85 * level,
-           1.45 + 0.5 * level, 0.25)
-    _prism_burst(center, c1, radius=3.5 + 1.8 * level, duration=0.38,
-                 rings=3 if level >= 1.0 else 2,
-                 confetti=min(16, int(6 + 5 * level)), smoke=True)
-    try:
-        bs.emitfx(position=ppos,
-                  velocity=(fx * 12.0 * fast, fy * 12.0 * fast + 1.5,
-                            fz * 12.0 * fast),
-                  count=min(48, int(18 * many)), scale=0.95, spread=0.22,
-                  emit_type='fairydust')
-    except Exception:
-        pass
-    if level >= 1.0:
-        _pillar(victim.position if victim else ppos,
-                c1, height=4.2 + 2.4 * min(level, 2.0),
-                width=1.6 + 0.5 * min(level, 2.0), rings=5, duration=0.45,
-                secondary=c2)
-    if level >= 2.0:
-        _rainbow_explosion(center, 2.4, c1, plumes=3, big=False)
-        _chroma_pulse((1.28, 0.92, 1.38), 0.18)
+    # Tight colored glint right at impact (never blinds the screen).
+    scol = _clamp_hdr(_bright(col, 0.96), 1.0)
+    dark_scol = tuple(c * 0.42 for c in scol)
+    _flash(center, scol, 0.42 + 0.24 * level, 0.85 + 0.35 * level,
+           0.95 + 0.25 * level, 0.18)
 
     # Shock bubbles chasing the fist forward: the "barrier" breaking.
     bubbles = 2 + int(min(level, 2.0))
@@ -1854,16 +1576,15 @@ def _release_punch_fx(spaz: Spaz, amount: float,
                                for k in range(3)),
                 emit_type='distortion', spread=0.5 * FX_STRENGTH,
             ))
-    # The wave rolling out over the ground in vivid triadic hues.
+    # Graphic shockwave rolling out across the floor (dark ink rim + color core).
     floor_pos = victim.position if victim else center
-    shock_radius = SHOCKWAVE_RADIUS * (0.6 + 0.55 * min(level, 2.0))
-    ring_pal = _triad(col, 1.85)
-    for idx, (delay, opacity) in enumerate(((0.0, 0.90), (0.06, 0.72), (0.12, 0.55))[:rings]):
-        _ring(
+    shock_radius = SHOCKWAVE_RADIUS * (0.55 + 0.5 * min(level, 2.0))
+    for idx, (delay, opacity) in enumerate(((0.0, 0.62), (0.06, 0.46), (0.12, 0.36))[:rings]):
+        _dark_ring(
             floor_pos,
-            ring_pal[idx % 3],
-            shock_radius * 2.25,
-            0.36,
+            dark_scol if idx % 2 == 0 else scol,
+            shock_radius * (2.05 + 0.12 * idx),
+            0.34,
             peak_opacity=opacity,
             delay=delay,
             start_size=0.35,
@@ -1905,21 +1626,20 @@ def _release_punch_fx(spaz: Spaz, amount: float,
         falloff = 1.0 - dist / shock_radius
         _knock(other, center, away, SHOCKWAVE_PUSH * power * (0.4 + falloff))
 
-    # Bubbles of force bursting out of the impact (triadic neon shells!).
-    tri = _triad(col, 1.8)
-    for idx, (delay, max_r) in enumerate(((0.0, 1.55), (0.045, 2.55),
-                                          (0.09, 3.65))[:rings]):
+    # Bubbles of force bursting out of the impact (restrained skin color).
+    for delay, bright, max_r in ((0.0, 0.92, 1.25), (0.05, 0.68, 2.05),
+                                 (0.1, 0.45, 2.85))[:rings]:
         sphere = bs.newnode(
             'shield',
             attrs={'position': center, 'radius': 0.1,
-                   'color': tri[idx % 3], 'hurt': 0.65},
+                   'color': tuple(c * bright for c in scol), 'hurt': 0.45},
         )
-        radius = max_r * (0.65 + 0.45 * min(level, 2.0))
-        rad_keys = {0.0: 0.1, delay + 0.26: radius}
+        radius = max_r * (0.6 + 0.4 * min(level, 2.0))
+        rad_keys = {0.0: 0.1, delay + 0.22: radius}
         if delay > 0.0:
             rad_keys[delay] = 0.1
         bs.animate(sphere, 'radius', rad_keys)
-        bs.timer(delay + 0.29, bs.CallStrict(_safe_del, sphere))
+        bs.timer(delay + 0.24, bs.CallStrict(_safe_del, sphere))
 
     # Motion streak along the punch, like a speed blur.
     for i in range(8):
@@ -1934,9 +1654,9 @@ def _release_punch_fx(spaz: Spaz, amount: float,
         bs.emitfx(position=floor_pos, count=int(1 + 2 * level),
                   emit_type='tendrils', tendril_type='smoke')
 
-    # The victim leaves a trail of sparks and vapor as they fly off.
+    # The victim leaves a skin-colored kinetic trail as they fly off.
     if victim:
-        _victim_trail(victim, 0.25 + 0.15 * level, many)
+        _victim_trail(victim, 0.30 + 0.16 * level, many, color=scol)
 
     # Impact frame: the whole screen dips dark for an instant.
     if IMPACT_FRAME and level >= 1.0:
@@ -1967,17 +1687,15 @@ def _freeze_node(target: bs.Node) -> None:
         return
     tpos = target.position_center
     target.handlemessage(bs.FreezeMessage(time=FROST_TIME))
-    bs.emitfx(position=tpos, velocity=(0, 4, 0), count=22, scale=0.82,
-              spread=0.55, chunk_type='ice')
+    bs.emitfx(position=tpos, velocity=(0, 3.2, 0), count=16, scale=0.68,
+              spread=0.48, chunk_type='ice')
     try:
-        bs.emitfx(position=tpos, velocity=(0, 2.2, 0), count=2,
+        bs.emitfx(position=tpos, velocity=(0, 1.4, 0), count=2,
                   emit_type='tendrils', tendril_type='ice')
-        bs.emitfx(position=tpos, velocity=(0, 3.0, 0), count=8, scale=0.72,
-                  spread=0.35, emit_type='fairydust')
     except Exception:
         pass
-    _flash(tpos, (0.45, 1.35, 1.85), 0.72, 1.25, 1.45, 0.3)
-    _ring(target.position, (0.35, 1.4, 1.85), 2.8, 0.3, peak_opacity=0.82)
+    _flash(tpos, (0.28, 0.72, 1.0), 0.45, 0.75, 0.85, 0.25)
+    _dark_ring(target.position, (0.14, 0.36, 0.88), 2.5, 0.28, peak_opacity=0.58)
     _snd('bsm_frost_wave', 0.55, tpos)
     # Gentle downward-drifting cold mist over 0.8 s above the frozen fighter.
     mist_state = {'step': 0}
@@ -2038,76 +1756,60 @@ def _freeze_node(target: bs.Node) -> None:
 
 def _frost_wave(pos: Sequence[float], owner: bs.Node | None,
                 radius: float, src_player: bs.Player | None = None) -> None:
-    """Blizzard aurora wave rolling out from a charged ice bomb."""
-    ice_cyan = (0.32, 1.42, 1.88)
-    aurora_violet = (0.88, 0.52, 1.82)
-    arctic_mint = (0.38, 1.78, 1.48)
+    """Arctic frost wave hugging the ground with real cryo ice tendrils."""
+    ice = (0.28, 0.72, 1.0)
+    cobalt = (0.14, 0.36, 0.88)
+    frost = (0.72, 0.88, 1.0)
     duration = radius / FROST_WAVE_SPEED
 
-    # Triple aurora expanding frost rings + cryo distortion.
-    _ring(pos, ice_cyan, radius * 2.2, duration, peak_opacity=0.92)
-    _ring(
-        (pos[0] + 0.14, pos[1] + 0.06, pos[2] - 0.14),
-        aurora_violet,
-        radius * 2.02,
-        duration * 0.94,
-        peak_opacity=0.82,
-        delay=0.05,
-    )
-    _ring(pos, arctic_mint, radius * 1.85, duration * 0.88,
-          peak_opacity=0.72, delay=0.1)
-    _pillar(pos, ice_cyan, height=6.5, width=1.9, rings=6, duration=0.55,
-            secondary=aurora_violet)
-    _confetti_sparks(pos, count=14, radius=radius * 0.72, duration=duration * 1.1,
-                     colors=(ice_cyan, aurora_violet, arctic_mint), lift=2.6)
-    _chroma_pulse((0.76, 1.06, 1.42), 0.18)
+    # Double grounded frost edge: deep cobalt ink rim + crisp cyan front.
+    _dark_ring(pos, cobalt, radius * 2.05, duration, peak_opacity=0.64)
+    _ring(pos, frost, radius * 1.92, duration * 0.94, peak_opacity=0.44, delay=0.03)
+    _tint_nudge((0.90, 0.96, 1.08), 0.16)
 
-    # Frosty patch on the ground that glows with the wave, then melts.
+    # Frosty patch on the ground that grows with the wave, then melts.
     patch = bs.newnode(
         'locator',
         attrs={
             'shape': 'circle',
             'position': pos,
-            'color': ice_cyan,
-            'opacity': 0.42,
+            'color': ice,
+            'opacity': 0.24,
             'draw_beauty': False,
-            'additive': True,
+            'additive': False,
         },
     )
     bs.animate_array(
-        patch, 'size', 1, {0: [0.6], duration: [radius * 2.15]}
+        patch, 'size', 1, {0: [0.5], duration: [radius * 2.0]}
     )
-    bs.animate(patch, 'opacity', {0: 0.42, duration: 0.30, duration + 1.6: 0})
-    bs.timer(duration + 1.7, bs.CallStrict(_safe_del, patch))
+    bs.animate(patch, 'opacity', {0: 0.24, duration: 0.18, duration + 1.4: 0})
+    bs.timer(duration + 1.5, bs.CallStrict(_safe_del, patch))
 
-    # Volumetric cyan + violet lights tinting real ice tendrils into aurora!
-    for lcol, off in ((ice_cyan, (-0.7, 0.45, 0.0)), (aurora_violet, (0.7, 0.75, 0.0))):
-        light = bs.newnode(
-            'light',
-            attrs={
-                'position': (pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]),
-                'color': lcol,
-                'radius': max(2.0, radius * 0.65),
-                'height_attenuated': False,
-                'lights_volumes': True,
-                'volume_intensity_scale': 1.0,
-            },
-        )
-        bs.animate(
-            light,
-            'intensity',
-            {0: 1.85, duration: 0.85, duration + 0.85: 0.0},
-        )
-        bs.timer(duration + 0.95, bs.CallStrict(_safe_del, light))
+    # Single tight volumetric cyan light tinting the real ice tendrils.
+    light = bs.newnode(
+        'light',
+        attrs={
+            'position': pos,
+            'color': ice,
+            'radius': max(1.6, radius * 0.48),
+            'height_attenuated': False,
+            'lights_volumes': True,
+            'volume_intensity_scale': 0.42,
+        },
+    )
+    bs.animate(
+        light,
+        'intensity',
+        {0: 0.56, duration: 0.24, duration + 0.6: 0.0},
+    )
+    bs.timer(duration + 0.7, bs.CallStrict(_safe_del, light))
 
-    bs.emitfx(position=pos, emit_type='distortion', spread=radius * 0.85)
-    bs.emitfx(position=pos, velocity=(0, 8, 0), count=65, scale=0.95,
-              spread=1.8, chunk_type='ice')
+    bs.emitfx(position=pos, emit_type='distortion', spread=radius * 0.52)
+    bs.emitfx(position=pos, velocity=(0, 6, 0), count=46, scale=0.82,
+              spread=1.55, chunk_type='ice')
     try:
-        bs.emitfx(position=pos, velocity=(0, 2.5, 0), count=6,
+        bs.emitfx(position=pos, velocity=(0, 1.6, 0), count=5,
                   emit_type='tendrils', tendril_type='ice')
-        bs.emitfx(position=pos, velocity=(0, 5.0, 0), count=26, scale=1.0,
-                  spread=radius * 0.45, emit_type='fairydust')
     except Exception:
         pass
     _snd('bsm_frost_wave', 1.0, pos)
@@ -2276,39 +1978,29 @@ def _power_up_bomb(spaz: Spaz, bomb: Bomb,
     bnode = bomb.node
     bomb_ref = weakref.ref(bomb)
 
-    c1, c2, c3 = _triad(col, 1.8)
+    bcol = _clamp_hdr(col, 1.0)
+    dark_bcol = tuple(c * 0.42 for c in bcol)
     light = bs.newnode(
         'light',
         owner=bomb.node,
         attrs={
-            'color': c1,
-            'radius': 0.48,
+            'color': bcol,
+            'radius': 0.22,
             'height_attenuated': False,
             'lights_volumes': True,
-            'volume_intensity_scale': 0.95,
+            'volume_intensity_scale': 0.36,
         },
     )
     bnode.connectattr('position', light, 'position')
 
     chunk = 'ice' if bomb.bomb_type == 'ice' else 'spark'
-    trail_tick = {'i': 0}
 
     def _trail() -> None:
         bmb = bomb_ref()
         cur_node = bmb.node if bmb is not None else None
         if cur_node and not getattr(bmb, '_exploded', False):
-            trail_tick['i'] += 1
-            bs.emitfx(position=cur_node.position, velocity=(0, 2.2, 0),
-                      count=4, scale=0.68, spread=0.16, chunk_type=chunk)
-            if trail_tick['i'] % 2 == 0:
-                try:
-                    bs.emitfx(position=cur_node.position, velocity=(0, 1.8, 0),
-                              count=2, scale=0.68, spread=0.14,
-                              emit_type='fairydust')
-                except Exception:
-                    pass
-            if amount >= MAX_CHARGE_TRIGGER:
-                light.color = _prism_color(trail_tick['i'] * 0.14, 1.8)
+            bs.emitfx(position=cur_node.position, velocity=(0, 1.6, 0),
+                      count=2, scale=0.55, spread=0.12, chunk_type=chunk)
         else:
             trail.clear()
 
@@ -2316,15 +2008,14 @@ def _power_up_bomb(spaz: Spaz, bomb: Bomb,
     trail: list[bs.Timer] = []
     if bomb.bomb_type == 'land_mine':
         bs.animate(light, 'intensity',
-                   {0: 0.25, 0.45: 0.65, 0.9: 0.25}, loop=True)
+                   {0: 0.12, 0.55: 0.28, 1.1: 0.12}, loop=True)
     else:
         bs.animate(light, 'intensity',
-                   {0: 0.35, 0.14: 0.85, 0.28: 0.35}, loop=True)
-        trail.append(bs.Timer(0.06, _trail, repeat=True))
+                   {0: 0.18, 0.15: 0.38, 0.3: 0.18}, loop=True)
+        trail.append(bs.Timer(0.08, _trail, repeat=True))
 
-    _flash(bnode.position, c1, 0.85, 1.35, 1.55, 0.32)
-    _prism_burst(bnode.position, c1, radius=2.8, duration=0.30,
-                 rings=2, confetti=6, smoke=False)
+    _flash(bnode.position, bcol, 0.48, 0.85, 0.9, 0.22)
+    _dark_ring(bnode.position, dark_bcol, 2.0, 0.24, peak_opacity=0.55)
     _snd('bsm_bomb_infuse', 0.9, bnode.position)
 
     def _on_explode(bmb: Bomb, blast: Blast) -> None:
@@ -2340,23 +2031,21 @@ def _power_up_bomb(spaz: Spaz, bomb: Bomb,
         )
         src_player = bmb.get_source_player(bs.Player)
 
-        _rainbow_explosion(pos, radius * 1.0, c1,
-                           plumes=4 if amount >= 2000.0 else 3,
-                           big=amount >= 1500.0)
-        _flash(pos, c1, radius * 0.9, radius * 1.45, 2.2, 0.5)
-        _prism_burst(pos, c1, radius=radius * 2.15, duration=0.46,
-                     rings=3, confetti=14 if amount >= 2000.0 else 10,
-                     smoke=True)
-        if amount >= 1500.0:
-            _pillar(pos, c1, height=6.5, width=min(3.2, radius * 0.72),
-                    rings=6, duration=0.52, secondary=c2)
-        if amount >= 2000.0:
-            _chroma_pulse((1.22, 1.04, 1.32), 0.16)
-        _starburst(pos, c1, rays=14, speed=15.0, scale=1.0,
-                   chunk='ice' if bmb.bomb_type == 'ice' else 'spark',
-                   fairydust=True)
-        _sparks(pos, 85, vel=(0, 10, 0), spread=radius * 0.75, scale=1.25)
-        _shake(2.4 + min(3.0, amount / 600.0))
+        expl = bs.newnode(
+            'explosion',
+            attrs={'position': pos, 'radius': radius * 0.95,
+                   'color': bcol, 'big': False},
+        )
+        bs.timer(1.0, bs.CallStrict(_safe_del, expl))
+        _flash(pos, bcol, radius * 0.55, radius * 0.95, 1.15, 0.34)
+        _dark_ring(pos, dark_bcol, radius * 2.05, 0.42, peak_opacity=0.66)
+        _ring(pos, bcol, radius * 1.85, 0.36, peak_opacity=0.45, delay=0.04)
+        bs.emitfx(position=pos, velocity=(0, 2.0, 0), count=3,
+                  emit_type='tendrils', tendril_type='thin_smoke')
+        _sparks(pos, 55, vel=(0, 8, 0), spread=radius * 0.6, scale=1.05)
+        bs.emitfx(position=pos, emit_type='distortion',
+                  spread=radius * 0.85)
+        _shake(1.8 + min(2.2, amount / 750.0))
         _snd('bsm_charged_blast', 1.0, pos)
 
         # Prune stale keys from earlier matches.
@@ -2842,23 +2531,18 @@ def _launch_impact_bomb(spaz: Spaz, bomb: Bomb) -> None:
         Spaz.bsm_charge_projectile(spaz, bomb)
 
     ppos = node.punch_position
-    c1, c2, c3 = _triad(col, 1.85)
-    _flash(ppos, c1, 1.05, 1.65, 1.75, 0.25)
-    _prism_burst(ppos, c1, radius=3.8 if charge >= MAX_CHARGE_TRIGGER else 2.8,
-                 duration=0.32, rings=3 if charge >= MAX_CHARGE_TRIGGER else 2,
-                 confetti=10 if charge >= MAX_CHARGE_TRIGGER else 6, smoke=False)
+    lcol = _clamp_hdr(col, 1.0)
+    _flash(ppos, lcol, 0.62, 0.95, 1.0, 0.18)
+    _dark_ring(ppos, tuple(c * 0.42 for c in lcol), 2.5, 0.24, peak_opacity=0.60)
     bs.emitfx(position=ppos,
-              velocity=(direction[0] * 14.0, direction[1] * 14.0 + 1.2,
-                        direction[2] * 14.0),
-              count=32, scale=0.95, spread=0.18, chunk_type='spark')
-    try:
-        bs.emitfx(position=ppos,
-                  velocity=(direction[0] * 10.0, direction[1] * 10.0 + 1.0,
-                            direction[2] * 10.0),
-                  count=16, scale=0.88, spread=0.16, emit_type='fairydust')
-    except Exception:
-        pass
-    _shake(1.2)
+              velocity=(direction[0] * 11.0, direction[1] * 11.0 + 0.8,
+                        direction[2] * 11.0),
+              count=22, scale=0.82, spread=0.14, chunk_type='spark')
+    # Small recoil dust kick behind the punch line.
+    bs.emitfx(position=ppos,
+              velocity=(-direction[0] * 3.0, 0.8, -direction[2] * 3.0),
+              count=1, emit_type='tendrils', tendril_type='thin_smoke')
+    _shake(0.9)
     _snd('bsm_impact_launch', 1.0, ppos)
     if target is not None:  # Lock-on chirp at the target.
         _snd('activate_beep', 0.7, target.position)
@@ -2984,8 +2668,14 @@ def _start_homing(bomb: Bomb, sender: bs.Node | None,
             state['last'] = bpos
             bnode.velocity = vel
             bs.emitfx(position=bpos, velocity=tuple(-c * 2.0 for c in fdir),
-                      count=2, scale=0.45, spread=0.08,
+                      count=2, scale=0.5, spread=0.08,
                       chunk_type='ice' if is_ice_orb else 'spark')
+            if is_ice_orb and int(state['time'] / _TICK) % 3 == 0:
+                try:
+                    bs.emitfx(position=bpos, velocity=tuple(-c * 1.2 for c in fdir),
+                              count=1, emit_type='tendrils', tendril_type='ice')
+                except Exception:
+                    pass
             return
         # Speeds up the whole flight (except steady ice orbs).
         if not is_ice_orb:
@@ -3101,18 +2791,7 @@ def _start_homing(bomb: Bomb, sender: bs.Node | None,
         state['vel'] = vel
         bnode.velocity = vel
         bs.emitfx(position=bpos, velocity=tuple(-c * 2.0 for c in fdir),
-                  count=4, scale=0.72, spread=0.14,
-                  chunk_type='ice' if is_ice_orb else 'spark')
-        try:
-            if is_ice_orb:
-                bs.emitfx(position=bpos, velocity=tuple(-c * 1.4 for c in fdir),
-                          count=1, emit_type='tendrils', tendril_type='ice')
-            elif int(state['time'] / _TICK) % 2 == 0:
-                bs.emitfx(position=bpos, velocity=tuple(-c * 1.5 for c in fdir),
-                          count=2, scale=0.65, spread=0.12,
-                          emit_type='fairydust')
-        except Exception:
-            pass
+                  count=2, scale=0.5, spread=0.1, chunk_type='spark')
 
     # Kept on the bomb (which the game keeps alive) so it can't be
     # garbage-collected mid-flight.
@@ -3372,32 +3051,25 @@ def _deflect_homing(spaz: Spaz, bomb: Bomb) -> None:
         _start_panda(spaz, bomb, state)
         return
 
-    c1, c2, c3 = _triad(_color(spaz), 1.85)
-    _flash(bpos, c1, 1.0, 1.5, 1.7, 0.22)
-    _prism_burst(bpos, c1, radius=3.8 if speed >= PANDA_SPEED else 2.8,
-                 duration=0.28, rings=2, confetti=10 if speed >= 24.0 else 6,
-                 smoke=False)
-    if speed >= 24.0:
-        _chroma_pulse((1.22, 1.12, 1.32), 0.12)
-    # A clean, showy return: prismatic sparks fanned along the new heading.
-    bs.emitfx(position=bpos, velocity=tuple(c * 16.0 for c in heading),
-              count=42, scale=1.08, spread=0.18, chunk_type='spark')
-    try:
-        bs.emitfx(position=bpos, velocity=tuple(c * 12.0 for c in heading),
-                  count=16, scale=0.92, spread=0.22, emit_type='fairydust')
-    except Exception:
-        pass
+    dcol = _heat_color(speed, 1.0)
+    _flash(bpos, dcol, 0.58, 0.9, 1.05, 0.15)
+    _dark_ring(bpos, tuple(c * 0.45 for c in dcol), 2.8, 0.24, peak_opacity=0.60)
+    if speed >= 26.0:
+        _tint_nudge((1.07, 0.96, 0.92), 0.10)
+    # Clean directional return spray fanned along the new heading.
+    bs.emitfx(position=bpos, velocity=tuple(c * 13.0 for c in heading),
+              count=30, scale=0.92, spread=0.15, chunk_type='spark')
     side, up = _perp_basis(heading)
-    for i in range(20):
-        ang = 2.0 * math.pi * i / 20
+    for i in range(16):
+        ang = 2.0 * math.pi * i / 16
         out = tuple(side[k] * math.cos(ang) + up[k] * math.sin(ang)
                     for k in range(3))
         bs.emitfx(position=bpos,
-                  velocity=tuple(out[k] * 9.0 + heading[k] * 2.5
+                  velocity=tuple(out[k] * 7.2 + heading[k] * 2.2
                                  for k in range(3)),
-                  count=2, scale=0.82, spread=0.04, chunk_type='spark')
-    bs.emitfx(position=bpos, emit_type='distortion', spread=1.35)
-    _shake(1.15)
+                  count=1, scale=0.75, spread=0.02, chunk_type='spark')
+    bs.emitfx(position=bpos, emit_type='distortion', spread=0.85)
+    _shake(0.85)
     _snd('bsm_pingpong_fast' if speed >= PANDA_SPEED else 'bsm_pingpong_hit',
          1.0, bpos)
     if back_to is not None:
@@ -3527,11 +3199,14 @@ def _impact_skip_bounce(bomb: Bomb, bpos: Sequence[float]) -> bool:
         vel = bnode.velocity
         bnode.velocity = (vel[0] * 0.9, max(5.5, abs(vel[1]) * 0.8 + 4.0),
                           vel[2] * 0.9)
-    col = _color(spaz) if spaz is not None else (1.0, 0.7, 0.3)
-    c1, c2, c3 = _triad(col, 1.85)
-    _flash(bpos, c1, 0.85, 1.35, 1.65, 0.24)
-    _prism_burst(bpos, c1, radius=3.6, duration=0.30, rings=2, confetti=8, smoke=False)
-    _starburst(bpos, c1, rays=10, speed=11.0, scale=0.85, chunk='spark', fairydust=True)
+    col = _clamp_hdr(_color(spaz) if spaz is not None else (0.98, 0.62, 0.18), 1.0)
+    _flash(bpos, col, 0.45, 0.72, 0.9, 0.16)
+    _dark_ring(bpos, tuple(c * 0.42 for c in col), 2.7, 0.26, peak_opacity=0.60)
+    _ring(bpos, col, 2.5, 0.22, peak_opacity=0.44)
+    bs.emitfx(position=bpos, velocity=(0, 3.8, 0), count=18, scale=0.72,
+              spread=0.45, chunk_type='spark')
+    bs.emitfx(position=bpos, count=1, emit_type='tendrils',
+              tendril_type='thin_smoke')
     _snd('bsm_impact_bounce', 0.95, bpos)
     return True
 
@@ -3568,46 +3243,41 @@ def _implosion_pull(pos: Sequence[float], owner: bs.Node | None,
             to_center[0], to_center[1] + 0.24, to_center[2],
         )
 
-    # Three staggered collapsing neon black-hole rings: magenta -> cyan -> indigo.
-    c1, c2, c3 = _triad(col, 1.85)
-    magenta = (1.75, 0.35, 1.48)
-    cyan = (0.32, 1.48, 1.92)
-    indigo = (0.68, 0.45, 1.85)
+    # 3 staggered collapsing vacuum rings (opaque dark ink -> steel blue -> slate).
+    outer_col = (0.14, 0.22, 0.36)
+    mid_col = (0.28, 0.48, 0.78)
+    core_col = (0.68, 0.80, 0.96)
     for delay, r_mul, rcol, op in (
-        (0.0, 1.65, magenta, 0.88),
-        (0.03, 1.28, cyan, 0.90),
-        (0.06, 0.92, indigo, 0.85),
+        (0.0, 1.55, outer_col, 0.82),
+        (0.03, 1.15, mid_col, 0.78),
+        (0.06, 0.72, core_col, 0.68),
     ):
         ring = bs.newnode(
             'locator',
             attrs={'shape': 'circleOutline', 'position': pos,
                    'color': rcol, 'opacity': 0.0 if delay else op,
-                   'draw_beauty': True, 'additive': True},
+                   'draw_beauty': True, 'additive': False},
         )
         bs.animate_array(
-            ring, 'size', 1, {0.0: [radius * r_mul], delay: [radius * r_mul], 0.24 + delay: [0.15]}
+            ring, 'size', 1,
+            {0.0: [radius * r_mul], delay: [radius * r_mul], 0.22 + delay: [0.12]},
         )
-        bs.animate(ring, 'opacity', {0.0: 0.0 if delay else op, delay: op, 0.18 + delay: op * 0.7, 0.24 + delay: 0.0})
-        bs.timer(0.28 + delay, bs.CallStrict(_safe_del, ring))
+        bs.animate(
+            ring, 'opacity',
+            {0.0: 0.0 if delay else op, delay: op, 0.17 + delay: op * 0.75,
+             0.22 + delay: 0.0},
+        )
+        bs.timer(0.26 + delay, bs.CallStrict(_safe_del, ring))
 
-    # Central singularity snap flash + volumetric violet cloud + dust!
-    _chroma_pulse((0.76, 0.78, 1.38), 0.18)
-    _pillar(pos, magenta, height=5.6, width=1.6, rings=5, duration=0.42, secondary=cyan)
-    _confetti_sparks(pos, count=14, radius=radius * 0.65, duration=0.38,
-                     colors=(magenta, cyan, indigo, c1), lift=2.1)
-
-    # Strong air-distortion ripple + swirling colored smoke.
+    _tint_nudge((0.86, 0.90, 1.05), 0.16)
     try:
-        bs.emitfx(position=pos, count=1, emit_type='distortion', spread=2.4)
-        bs.emitfx(position=pos, velocity=(0.0, 1.8, 0.0), count=5,
+        bs.emitfx(position=pos, count=1, emit_type='distortion', spread=1.6)
+        bs.emitfx(position=pos, velocity=(0.0, 0.8, 0.0), count=3,
                   emit_type='tendrils', tendril_type='thin_smoke')
-        bs.emitfx(position=pos, velocity=(0.0, 3.0, 0.0), count=22,
-                  scale=0.92, spread=radius * 0.45, emit_type='fairydust')
     except Exception:
         pass
 
-    # Dark vacuum scorch with vivid dual neon rim fading over 8 s.
-    scorch_size = 2.1 if radius > 6.0 else 1.55
+    scorch_size = 1.9 if radius > 6.0 else 1.4
     try:
         scorch = bs.newnode(
             'scorch',
@@ -3615,7 +3285,7 @@ def _implosion_pull(pos: Sequence[float], owner: bs.Node | None,
                 'position': pos,
                 'size': scorch_size,
                 'big': False,
-                'color': (0.14, 0.08, 0.28),
+                'color': (0.08, 0.10, 0.16),
             },
         )
     except Exception:
@@ -3627,36 +3297,35 @@ def _implosion_pull(pos: Sequence[float], owner: bs.Node | None,
     rim = bs.newnode(
         'locator',
         attrs={'shape': 'circleOutline', 'position': pos,
-               'color': cyan, 'opacity': 0.78,
-               'size': [scorch_size * 1.1], 'draw_beauty': False,
-               'additive': True},
+               'color': (0.36, 0.56, 0.84), 'opacity': 0.55,
+               'size': [scorch_size * 0.98], 'draw_beauty': True,
+               'additive': False},
     )
-    bs.animate(rim, 'opacity', {0.0: 0.78, 1.2: 0.0})
-    bs.timer(1.25, bs.CallStrict(_safe_del, rim))
+    bs.animate(rim, 'opacity', {0.0: 0.55, 1.1: 0.0})
+    bs.timer(1.15, bs.CallStrict(_safe_del, rim))
 
-    for lcol, lrad in ((magenta, 3.4), (cyan, 2.2)):
-        light = bs.newnode(
-            'light',
-            attrs={'position': pos, 'color': lcol, 'radius': lrad,
-                   'intensity': 1.75, 'lights_volumes': True,
-                   'volume_intensity_scale': 1.0},
-        )
-        bs.animate(light, 'radius', {0: lrad, 0.26: 0.25})
-        bs.animate(light, 'intensity', {0: 1.75, 0.28: 0.0})
-        bs.timer(0.32, bs.CallStrict(_safe_del, light))
+    light = bs.newnode(
+        'light',
+        attrs={'position': pos, 'color': mid_col, 'radius': 2.0,
+               'intensity': 0.45, 'lights_volumes': True,
+               'volume_intensity_scale': 0.42},
+    )
+    bs.animate(light, 'radius', {0: 2.0, 0.24: 0.18})
+    bs.animate(light, 'intensity', {0: 0.45, 0.24: 0.0})
+    bs.timer(0.28, bs.CallStrict(_safe_del, light))
 
-    n_streaks = 28
+    n_streaks = 24
     for i in range(n_streaks):
         ang = 2.0 * math.pi * i / n_streaks
-        sr = radius * 0.82
-        sp = (pos[0] + math.cos(ang) * sr, pos[1] + 0.35 + 0.22 * (i % 3),
+        sr = radius * 0.78
+        sp = (pos[0] + math.cos(ang) * sr, pos[1] + 0.30,
               pos[2] + math.sin(ang) * sr)
-        in_v = (-math.cos(ang) * 18.0, -0.8, -math.sin(ang) * 18.0)
-        bs.emitfx(position=sp, velocity=in_v, count=3,
-                  scale=0.72, spread=0.06,
+        in_v = (-math.cos(ang) * 16.0, -0.7, -math.sin(ang) * 16.0)
+        bs.emitfx(position=sp, velocity=in_v, count=2,
+                  scale=0.62, spread=0.06,
                   chunk_type='spark' if i % 2 == 0 else 'rock')
 
-    _shake(1.4 if radius > 6.0 else 0.95)
+    _shake(0.95 if radius > 6.0 else 0.65)
     _snd('bsm_implosion_pull', 1.0, pos)
 
 
@@ -3684,13 +3353,8 @@ def _shrapnel_tracer(frag: Bomb) -> None:
                 stopping = True
                 return
             fpos = fnode.position
-            bs.emitfx(position=fpos, velocity=(0.0, 0.5, 0.0), count=2,
-                      scale=0.55, spread=0.08, chunk_type='spark')
-            try:
-                bs.emitfx(position=fpos, velocity=(0.0, 0.4, 0.0), count=1,
-                          scale=0.55, spread=0.06, emit_type='fairydust')
-            except Exception:
-                pass
+            bs.emitfx(position=fpos, velocity=(0.0, 0.3, 0.0), count=1,
+                      scale=0.36, spread=0.05, chunk_type='spark')
             if tstate['step'] % 2 == 0:
                 bs.emitfx(position=fpos, count=1, emit_type='tendrils',
                           tendril_type='thin_smoke')
@@ -3792,17 +3456,13 @@ def _shrapnel_pop(frag: Bomb) -> None:
                 hit_subtype='normal',
             )
         )
-    fcol = _prism_color(random.random(), 1.8)
-    expl = bs.newnode('explosion', attrs={'position': pos, 'radius': 0.72, 'color': fcol})
+    expl = bs.newnode('explosion', attrs={
+        'position': pos, 'radius': 0.58, 'color': (0.95, 0.48, 0.14)})
     bs.timer(1.0, bs.CallStrict(_safe_del, expl))
-    _ring(pos, fcol, 2.2, 0.24, peak_opacity=0.8)
-    bs.emitfx(position=pos, velocity=(0, 3.8, 0), count=20, scale=0.78,
-              spread=0.45, chunk_type='spark')
-    try:
-        bs.emitfx(position=pos, velocity=(0, 3.0, 0), count=8, scale=0.72,
-                  spread=0.35, emit_type='fairydust')
-    except Exception:
-        pass
+    bs.emitfx(position=pos, velocity=(0, 2.8, 0), count=14, scale=0.65,
+              spread=0.38, chunk_type='spark')
+    bs.emitfx(position=pos, velocity=(0, 2.2, 0), count=6, scale=0.52,
+              spread=0.32, chunk_type='metal')
     _snd('explosion01', 0.65, pos)
     frag.handlemessage(bs.DieMessage())
 
@@ -3969,10 +3629,10 @@ def _marks_tick(keeper: dict) -> None:
                     owner=node,
                     attrs={
                         'shape': 'circleOutline',
-                        'color': (1.85, 0.35, 0.45),
-                        'opacity': 0.85,
-                        'draw_beauty': False,
-                        'additive': True,
+                        'color': (0.95, 0.22, 0.14),
+                        'opacity': 0.68,
+                        'draw_beauty': True,
+                        'additive': False,
                     },
                 )
                 node.connectattr('position', ret, 'position')
@@ -3980,11 +3640,15 @@ def _marks_tick(keeper: dict) -> None:
                     ret,
                     'size',
                     1,
-                    {0: [1.75], 0.35: [1.05], 0.7: [1.75]},
+                    {0: [1.45], 0.42: [0.98], 0.84: [1.45]},
                     loop=True,
                 )
                 reticles[node] = ret
-            ret.color = _hsv(0.0 + 0.14 * wave, 0.96, 1.85)
+            ret.color = (
+                0.96,
+                0.18 + 0.34 * wave,
+                0.10 + 0.06 * wave,
+            )
     for node in list(reticles):
         if roles.get(node) != 'target':
             _safe_del(reticles.pop(node, None))
@@ -4180,26 +3844,20 @@ def _low_fly(bomb: Bomb, bnode: bs.Node, state: dict, speed: float) -> None:
     bnode.velocity = vel
     low_tick = int(state.get('low_tick', 0)) + 1
     state['low_tick'] = low_tick
-    bs.emitfx(position=bpos, velocity=tuple(-c * 3.5 for c in cur),
-              count=4 + int(speed / 5.0), scale=1.15, spread=0.14,
+    bs.emitfx(position=bpos, velocity=tuple(-c * 3.0 for c in cur),
+              count=2 + int(speed / 8.0), scale=1.0, spread=0.12,
               chunk_type='spark')
     if int(state['spin'] * 3) % 2 == 0:
-        try:
-            bs.emitfx(position=bpos, velocity=(0, 0.8, 0), count=2, scale=0.82,
-                      spread=0.08, emit_type='fairydust')
-        except Exception:
-            pass
-    # Ball game neon vortex & dust ribbon under heated rallies (4+ deflects).
-    if state.get('deflects', 0) >= 4 and low_tick % 2 == 0:
-        bs.emitfx(position=bpos, count=1, emit_type='tendrils',
-                  tendril_type='thin_smoke')
+        bs.emitfx(position=bpos, velocity=(0, 0.5, 0), count=1, scale=0.7,
+                  spread=0.05, chunk_type='sweat')
+    # Ball game dust ribbon under fast rallies (5+ deflects).
     if state.get('deflects', 0) >= 5 and low_tick % 3 == 0:
         bs.emitfx(
             position=(bpos[0], bpos[1] - 0.85, bpos[2]),
-            velocity=(-cur[0] * 1.6, 0.85, -cur[2] * 1.6),
-            count=2,
-            scale=0.58,
-            spread=0.22,
+            velocity=(-cur[0] * 1.2, 0.65, -cur[2] * 1.2),
+            count=1,
+            scale=0.46,
+            spread=0.18,
             chunk_type='rock' if low_tick % 6 == 0 else 'sweat',
         )
 
@@ -4237,15 +3895,15 @@ def _pingpong_fly(bomb: Bomb, bnode: bs.Node, state: dict,
     pp_tick = int(state.get('pp_tick', 0)) + 1
     state['pp_tick'] = pp_tick
 
-    # Vivid volumetric trail light (cycles rainbow at hyper speed!).
+    # Tight light whose color physically heats up with speed (12 -> 36 m/s).
     sender = state.get('sender')
     sender_spaz = sender.getdelegate(Spaz) if sender else None
-    if speed >= 26.0:
-        hcol = _prism_color(state['spin'] * 0.22, 1.85)
+    if speed >= 20.0:
+        hcol = _heat_color(speed, 0.98)
     elif sender_spaz is not None:
-        hcol = _clamp_hdr(_bright(_color(sender_spaz), 1.65), 1.85)
+        hcol = _clamp_hdr(_bright(_color(sender_spaz), 0.92), 1.0)
     else:
-        hcol = (1.75, 1.35, 0.45)
+        hcol = (0.95, 0.82, 0.48)
     tlight = state.get('trail_light')
     if tlight is None or not tlight:
         tlight = bs.newnode(
@@ -4253,58 +3911,48 @@ def _pingpong_fly(bomb: Bomb, bnode: bs.Node, state: dict,
             owner=bnode,
             attrs={
                 'color': hcol,
-                'radius': 0.45,
-                'intensity': 0.95,
+                'radius': 0.24,
+                'intensity': 0.34,
                 'height_attenuated': False,
                 'lights_volumes': True,
-                'volume_intensity_scale': 1.0,
+                'volume_intensity_scale': 0.38,
             },
         )
         bnode.connectattr('position', tlight, 'position')
         state['trail_light'] = tlight
     else:
         tlight.color = hcol
-        tlight.radius = 0.45 + min(0.7, (speed - 12.0) * 0.03)
-        tlight.intensity = 0.75 + min(1.0, (speed - 12.0) * 0.045)
+        tlight.intensity = min(0.58, 0.30 + (speed - 12.0) * 0.012)
 
     if speed < 20.0:
-        # 12-19 m/s: crisp glowing spark + fairydust comet tail.
-        bs.emitfx(position=bpos, velocity=tuple(-c * 3.0 for c in heading),
-                  count=4, scale=0.92, spread=0.10, chunk_type='spark')
+        # 12-19 m/s: crisp dotted spark trail.
         if pp_tick % 2 == 0:
-            try:
-                bs.emitfx(position=bpos, velocity=tuple(-c * 1.8 for c in heading),
-                          count=2, scale=0.72, spread=0.09, emit_type='fairydust')
-            except Exception:
-                pass
+            bs.emitfx(position=bpos, velocity=tuple(-c * 2.5 for c in heading),
+                      count=2, scale=0.75, spread=0.08, chunk_type='spark')
+        if pp_tick % 4 == 0:
+            bs.emitfx(position=bpos, velocity=(0, 0.4, 0), count=1,
+                      scale=0.55, spread=0.04, chunk_type='sweat')
     else:
-        # 20-36 m/s: double-helix neon vortex ribbon around flight line!
-        hspin = state['spin'] * 3.2
+        # 20-36 m/s: heated corkscrew vapor & spark ribbon.
+        hspin = state['spin'] * 2.8
         for phase, chunk in ((0.0, 'spark'), (math.pi, 'sweat')):
             ha, hb = math.cos(hspin + phase), math.sin(hspin + phase)
-            off = tuple((side[k] * ha + up[k] * hb) * 0.30 for k in range(3))
+            off = tuple((side[k] * ha + up[k] * hb) * 0.24 for k in range(3))
             bs.emitfx(position=tuple(bpos[k] + off[k] for k in range(3)),
-                      velocity=tuple(-heading[k] * 3.0 + off[k] * 3.2
+                      velocity=tuple(-heading[k] * 2.6 + off[k] * 2.5
                                      for k in range(3)),
-                      count=3 if chunk == 'spark' else 2,
-                      scale=0.95 if chunk == 'spark' else 0.72,
-                      spread=0.06, chunk_type=chunk)
-        if pp_tick % 2 == 0:
+                      count=2 if chunk == 'spark' else 1,
+                      scale=0.76 if chunk == 'spark' else 0.58,
+                      spread=0.05, chunk_type=chunk)
+        if pp_tick % 3 == 0:
             bs.emitfx(position=bpos, count=1, emit_type='tendrils',
                       tendril_type='thin_smoke')
-            try:
-                bs.emitfx(position=bpos, velocity=tuple(-c * 2.5 for c in heading),
-                          count=3, scale=0.88, spread=0.16, emit_type='fairydust')
-            except Exception:
-                pass
-        # 25-36 m/s: Hyper-Mach rainbow sonic rings!
+        # 28-36 m/s: ember-crimson Mach vapor rings trailing directly behind.
         now = bs.time()
-        mach_dt = 0.11 if speed >= 30.0 else 0.16
-        if speed >= 25.0 and now - state.get('last_mach', -9.0) >= mach_dt:
+        if speed >= 28.0 and now - state.get('last_mach', -9.0) >= 0.16:
             state['last_mach'] = now
-            mpos = tuple(bpos[k] - heading[k] * 0.30 for k in range(3))
-            _ring(mpos, _prism_color(now * 2.4, 1.85),
-                  2.4 if speed >= 30.0 else 1.8, 0.22, peak_opacity=0.88)
+            mpos = tuple(bpos[k] - heading[k] * 0.28 for k in range(3))
+            _ring(mpos, hcol, 1.55, 0.20, peak_opacity=0.48, start_size=0.25)
 
 
 def _cone_blast(bomb: Bomb) -> None:
@@ -4369,53 +4017,47 @@ def _cone_blast(bomb: Bomb) -> None:
                     hit_subtype='bsm_unparriable',
                 )
             )
-    # Massive prismatic plasma beam rolling down the cone!
-    cone_cols = [(1.9, 1.35, 0.25), (1.9, 0.72, 0.18), (1.85, 0.28, 0.88),
-                 (1.65, 0.25, 1.65), (0.38, 1.35, 1.9)]
-    _prism_burst(pos, (1.9, 0.85, 0.22), radius=5.6, duration=0.45,
-                 rings=3, confetti=14, smoke=True)
-    _chroma_pulse((1.38, 0.92, 0.65), 0.18)
-    for i in range(9):
-        along = 0.35 + i * CONE_LENGTH / 9.0
-        cpos = tuple(pos[k] + fwd[k] * along for k in range(3))
-        ccol = cone_cols[i % len(cone_cols)]
-        bs.timer(0.02 * i, bs.CallStrict(
-            _cone_fire, cpos, 0.6 + 0.24 * i, ccol))
+    # Focused forward plasma-fire cone (gold core -> molten orange -> crimson soot).
+    cone_cols = ((0.98, 0.84, 0.34), (0.98, 0.52, 0.14), (0.92, 0.24, 0.10))
+    _dark_ring(pos, (0.42, 0.12, 0.06), 4.6, 0.32, peak_opacity=0.68)
+    _tint_nudge((1.09, 0.96, 0.88), 0.14)
+    for i in range(7):
+        along = 0.4 + i * CONE_LENGTH / 7.0
+        ccol = cone_cols[min(2, i * 3 // 7)]
+        bs.timer(0.022 * i, bs.CallStrict(
+            _cone_fire, tuple(pos[k] + fwd[k] * along for k in range(3)),
+            0.5 + 0.22 * i, ccol))
     side, up = _perp_basis(fwd)
     spread = math.tan(math.radians(CONE_ANGLE / 2.0))
-    for _ in range(24):
+    for _ in range(18):
         ang = random.uniform(0.0, 2.0 * math.pi)
         rad = random.uniform(0.0, spread)
         ray = _norm([fwd[k] + (side[k] * math.cos(ang) + up[k]
                                * math.sin(ang)) * rad for k in range(3)])[0]
-        bs.emitfx(position=pos, velocity=tuple(c * 26.0 for c in ray),
-                  count=7, scale=1.25, spread=0.06, chunk_type='spark')
-    try:
-        bs.emitfx(position=pos, velocity=tuple(c * 14.0 for c in fwd),
-                  count=32, scale=1.1, spread=0.55, emit_type='fairydust')
-    except Exception:
-        pass
-    bs.emitfx(position=pos, emit_type='distortion', spread=3.5)
-    scorch = bs.newnode('scorch', attrs={'position': pos, 'size': 1.8,
-                                         'big': True})
+        bs.emitfx(position=pos, velocity=tuple(c * 24.0 for c in ray),
+                  count=6, scale=1.08, spread=0.05, chunk_type='spark')
+    bs.emitfx(position=pos, emit_type='distortion', spread=2.2 * FX_STRENGTH)
+    scorch = bs.newnode('scorch', attrs={'position': pos, 'size': 1.5,
+                                         'big': False})
     bs.animate(scorch, 'presence', {3.0: 1.0, 10.0: 0.0})
     bs.timer(10.0, bs.CallStrict(_safe_del, scorch))
-    _shake(3.4)
+    _shake(2.9)
     _snd('bsm_cone_blast', 1.0, pos)
     bomb.handlemessage(bs.DieMessage())
 
 
 def _cone_fire(pos: Sequence[float], radius: float,
-               color: Sequence[float] = (1.85, 0.85, 0.28)) -> None:
-    expl = bs.newnode('explosion', attrs={'position': pos, 'radius': radius,
-                                          'color': _clamp_hdr(color, 1.9)})
+               color: Sequence[float] = (0.98, 0.52, 0.14)) -> None:
+    expl = bs.newnode('explosion', attrs={
+        'position': pos, 'radius': radius, 'color': _clamp_hdr(color, 1.0)})
     bs.timer(1.0, bs.CallStrict(_safe_del, expl))
     lt = bs.newnode('light', attrs={
-        'position': pos, 'color': _clamp_hdr(color, 1.85),
-        'radius': max(1.2, radius * 1.15), 'height_attenuated': False,
-        'lights_volumes': True, 'volume_intensity_scale': 1.0})
-    bs.animate(lt, 'intensity', {0.0: 1.5, 0.35: 0.0})
-    bs.timer(0.4, bs.CallStrict(_safe_del, lt))
+        'position': pos, 'color': _clamp_hdr(color, 1.0),
+        'radius': max(0.8, radius * 0.9), 'intensity': 0.42,
+        'height_attenuated': False, 'lights_volumes': True,
+        'volume_intensity_scale': 0.36})
+    bs.animate(lt, 'intensity', {0.0: 0.42, 0.3: 0.0})
+    bs.timer(0.35, bs.CallStrict(_safe_del, lt))
 
 
 def _panda_vignette_on(gnode: bs.Node) -> bool:
@@ -4499,26 +4141,19 @@ def _start_panda(spaz: Spaz, bomb: Bomb, state: dict) -> None:
     bs.timer(PANDA_TIME + 0.15, bs.CallStrict(_end_panda_slowmo, panda))
     bs.basetimer(max(3.0, PANDA_TIME * 5.0),
                  bs.CallStrict(_end_panda_slowmo, panda))
-    col = _bright(_color(spaz), 1.7)
-    jade = (0.35, 1.85, 1.32)
-    gold = (1.9, 1.48, 0.35)
-    # Celestial lotus rings opening around the fighter!
-    _ring(node.position, gold, 4.8, PANDA_TIME, peak_opacity=0.88)
-    _ring(node.position, jade, 3.8, PANDA_TIME * 0.92, peak_opacity=0.78, delay=0.04)
-    _ring(node.position, col, 3.0, PANDA_TIME * 0.85, peak_opacity=0.72, delay=0.08)
-    plight = bs.newnode('light', owner=node, attrs={
-        'color': gold, 'radius': 2.2, 'height_attenuated': False,
-        'lights_volumes': True, 'volume_intensity_scale': 1.0})
-    node.connectattr('position_center', plight, 'position')
-    bs.animate(plight, 'intensity', {0: 1.65, PANDA_TIME: 0.0})
-    bs.timer(PANDA_TIME + 0.08, bs.CallStrict(_safe_del, plight))
-    # 4 celestial Yin-Yang-Prismatic comet orbs circling the floor.
+    gold = (0.94, 0.76, 0.30)
+    jade = (0.30, 0.72, 0.58)
+    # Serene ink-gold & jade ground rings opening calmly during slow-mo.
+    _dark_ring(node.position, jade, 3.6, PANDA_TIME, peak_opacity=0.58, start_size=0.5)
+    _dark_ring(node.position, gold, 2.7, PANDA_TIME * 0.92, peak_opacity=0.52,
+               delay=0.06, start_size=0.7)
+    # Two opposing Yin-Yang orbs circling the floor under the fighter.
     yy_dots = []
-    for yy_col in (gold, (0.45, 1.25, 1.9), jade, (1.85, 0.45, 1.35)):
+    for yy_col in (gold, (0.48, 0.64, 0.78)):
         dot = bs.newnode('locator', owner=node, attrs={
             'shape': 'circle', 'position': node.position,
-            'color': yy_col, 'opacity': 0.92, 'size': [0.34],
-            'draw_beauty': False, 'additive': True})
+            'color': yy_col, 'opacity': 0.78, 'size': [0.28],
+            'draw_beauty': True, 'additive': False})
         yy_dots.append(dot)
     panda['yinyang'] = yy_dots
     _snd('bsm_panda_orbit', 1.0, node.position)
@@ -4604,17 +4239,10 @@ def _panda_step(bomb: Bomb, state: dict) -> None:
         if node:
             bomb._bst_last_deflect = (node, bs.time())  # type: ignore[attr-defined]
         bnode.velocity = state['vel']
-        _prism_burst(bpos, (1.9, 1.48, 0.35), radius=5.0, duration=0.38,
-                     rings=3, confetti=14, smoke=True)
-        _chroma_pulse((1.28, 1.18, 0.85), 0.16)
-        bs.emitfx(position=bpos, velocity=tuple(c * 14.0 for c in heading),
-                  count=52, scale=1.12, spread=0.22, chunk_type='spark')
-        try:
-            bs.emitfx(position=bpos, velocity=tuple(c * 10.0 for c in heading),
-                      count=24, scale=1.0, spread=0.26, emit_type='fairydust')
-        except Exception:
-            pass
-        _shake(1.85)
+        bs.emitfx(position=bpos, velocity=tuple(c * 10.0 for c in heading),
+                  count=36, scale=0.9, spread=0.2, chunk_type='spark')
+        bs.emitfx(position=bpos, emit_type='distortion', spread=1.2)
+        _shake(1.4)
         _snd('bsm_pingpong_fast', 1.0, bpos)
         return
     # One flowing circle around them, rising and falling like a wave.
@@ -4634,32 +4262,25 @@ def _panda_step(bomb: Bomb, state: dict) -> None:
     bpos = bnode.position
     bnode.velocity = tuple(t + (g - p) * 4.0
                            for t, g, p in zip(tangent, goal, bpos))
-    # A flowing neon ribbon behind it.
-    bs.emitfx(position=bpos, velocity=(0, 0.5, 0), count=3, scale=0.88,
-              spread=0.06, chunk_type='spark')
-    try:
-        bs.emitfx(position=bpos, velocity=(0, 0.6, 0), count=2, scale=0.82,
-                  spread=0.08, emit_type='fairydust')
-    except Exception:
-        pass
-    bs.emitfx(position=bpos, count=1, emit_type='tendrils',
-              tendril_type='thin_smoke')
-    # 4 celestial orbs circling the floor under the fighter.
+    # A flowing ribbon behind it.
+    bs.emitfx(position=bpos, velocity=(0, 0.3, 0), count=2, scale=0.7,
+              spread=0.05, chunk_type='sweat')
+    bs.emitfx(position=bpos, velocity=(0, 0.2, 0), count=1, scale=0.5,
+              spread=0.05, chunk_type='spark')
+    # Opposing Yin-Yang spark dots circling the floor under the fighter.
     yy_dots = panda.get('yinyang', ())
     if yy_dots:
         fpos = node.position
-        nd = len(yy_dots)
         for k, dot in enumerate(yy_dots):
-            yang = ang + k * (2.0 * math.pi / nd)
-            dpos = (fpos[0] + math.cos(yang) * 1.65,
-                    fpos[1] + 0.14 + 0.12 * math.sin(yang * 2.0 + k),
-                    fpos[2] + math.sin(yang) * 1.65)
+            yang = ang + k * math.pi
+            dpos = (fpos[0] + math.cos(yang) * 1.25, fpos[1] + 0.08,
+                    fpos[2] + math.sin(yang) * 1.25)
             if dot:
                 dot.position = dpos
             if int(tnow / _TICK) % 2 == 0:
-                bs.emitfx(position=dpos, velocity=(0, 1.0, 0), count=2,
-                          scale=0.52, spread=0.06,
-                          chunk_type='spark' if k % 2 == 0 else 'sweat')
+                bs.emitfx(position=dpos, velocity=(0, 0.6, 0), count=1,
+                          scale=0.38, spread=0.05,
+                          chunk_type='spark' if k == 0 else 'sweat')
 
 
 def _shell_pop(shell: Bomb, at: Sequence[float] | None = None) -> None:
@@ -4698,17 +4319,13 @@ def _shell_pop(shell: Bomb, at: Sequence[float] | None = None) -> None:
                 hit_subtype='normal',
             )
         )
-    scol = _prism_color(random.random(), 1.85)
-    expl = bs.newnode('explosion', attrs={'position': pos, 'radius': 0.65, 'color': scol})
+    shooter_col = getattr(shell, '_bst_shell_col', (0.96, 0.62, 0.18))
+    expl = bs.newnode('explosion', attrs={
+        'position': pos, 'radius': 0.5, 'color': _clamp_hdr(shooter_col, 1.0)})
     bs.timer(1.0, bs.CallStrict(_safe_del, expl))
-    _ring(pos, scol, 2.3, 0.24, peak_opacity=0.85)
-    bs.emitfx(position=pos, velocity=(0, 3.5, 0), count=24, scale=0.82,
-              spread=0.42, chunk_type='spark')
-    try:
-        bs.emitfx(position=pos, velocity=(0, 2.8, 0), count=10, scale=0.78,
-                  spread=0.35, emit_type='fairydust')
-    except Exception:
-        pass
+    _dark_ring(pos, tuple(c * 0.48 for c in shooter_col), 1.9, 0.20, peak_opacity=0.58)
+    bs.emitfx(position=pos, velocity=(0, 2.2, 0), count=16, scale=0.65,
+              spread=0.32, chunk_type='spark')
     _snd('bsm_shell_hit', 0.9, pos)
     shell.handlemessage(bs.DieMessage())
 
@@ -4773,12 +4390,14 @@ def _fire_shot(spaz: Spaz) -> None:
         snode.gravity_scale = 0.0
     except Exception:
         pass
-    col = _bright(_color(spaz), 1.7)
-    # Vivid volumetric glowing core (homing shells cycle neon rainbow!).
+    col = _clamp_hdr(_bright(_color(spaz), 0.95), 1.0)
+    shot._bst_shell_col = col  # type: ignore[attr-defined]
+    # Tight light in shooter color (homing shells use warm amber-gold nose glow).
+    glow_col = (0.98, 0.76, 0.22) if homing else col
     glow = bs.newnode('light', owner=snode, attrs={
-        'color': col, 'radius': 0.42, 'intensity': 0.95,
+        'color': glow_col, 'radius': 0.18, 'intensity': 0.36,
         'height_attenuated': False, 'lights_volumes': True,
-        'volume_intensity_scale': 1.0})
+        'volume_intensity_scale': 0.34})
     snode.connectattr('position', glow, 'position')
     # A double helix of sparks spun around the flight line.
     side, slen = _norm((-facing[2], 0.0, facing[0]))
@@ -4841,40 +4460,30 @@ def _fire_shot(spaz: Spaz) -> None:
             return
         state['last'] = pos
         snode.velocity = tuple(c * speed for c in heading)
-        spin = state['time'] * 34.0
-        if state.get('homing'):
-            glow.color = _prism_color(state['time'] * 2.8, 1.85)
+        spin = state['time'] * 30.0
         for phase, chunk in ((0.0, 'spark'), (math.pi, 'sweat')):
             ca, sa = math.cos(spin + phase), math.sin(spin + phase)
-            off = tuple((side[k] * ca + up[k] * sa) * 0.24 for k in range(3))
+            off = tuple((side[k] * ca + up[k] * sa) * 0.18 for k in range(3))
             bs.emitfx(position=tuple(pos[k] + off[k] for k in range(3)),
-                      velocity=tuple(off[k] * 4.5 for k in range(3)),
-                      count=2, scale=0.66, spread=0.04, chunk_type=chunk)
-        if int(state['time'] / _TICK) % 2 == 0:
-            try:
-                bs.emitfx(position=pos, velocity=(0.0, 0.6, 0.0), count=2,
-                          scale=0.66, spread=0.1, emit_type='fairydust')
-            except Exception:
-                pass
-        if int(state['time'] / _TICK) % 3 == 0:
+                      velocity=tuple(off[k] * 4.0 for k in range(3)),
+                      count=1, scale=0.45, spread=0.0, chunk_type=chunk)
+        if int(state['time'] / _TICK) % 4 == 0:
             bs.emitfx(position=pos, count=1, emit_type='tendrils',
                       tendril_type='thin_smoke')
 
     shot._bst_flight = bs.Timer(  # type: ignore[attr-defined]
         _TICK, _step, repeat=True
     )
-    # Muzzle: vibrant triad ring + spark crown + fairydust.
-    for i in range(14):
-        ang = 2.0 * math.pi * i / 14
+    # Muzzle: a little ring of sparks around the barrel.
+    for i in range(10):
+        ang = 2.0 * math.pi * i / 10
         out = tuple(side[k] * math.cos(ang) + up[k] * math.sin(ang)
                     for k in range(3))
         bs.emitfx(position=start,
-                  velocity=tuple(out[k] * 7.0 + facing[k] * 3.0
+                  velocity=tuple(out[k] * 5.0 + facing[k] * 2.0
                                  for k in range(3)),
-                  count=2, scale=0.68, spread=0.04, chunk_type='spark')
-    _prism_burst(start, col, radius=2.4, duration=0.22, rings=2,
-                 confetti=5, smoke=False)
-    _flash(start, col, 0.72, 1.1, 1.45, 0.18)
+                  count=1, scale=0.5, spread=0.0, chunk_type='spark')
+    _flash(start, glow_col, 0.38, 0.58, 0.85, 0.12)
     _snd('bsm_shell_fire', 0.9, start)
     _step()  # Point blank: hits whoever is right in front at once.
 
@@ -4929,12 +4538,11 @@ def _deflect_shell(spaz: Spaz, shot: Bomb) -> None:
     shot._bst_last_deflect = (node, bs.time())  # type: ignore[attr-defined]
     spaz._punched_nodes.add(snode)
     snode.velocity = tuple(c * speed for c in heading)
-    col = _bright(_color(spaz), 1.75)
-    _prism_burst(spos, col, radius=2.8, duration=0.24, rings=2,
-                 confetti=8, smoke=False)
-    bs.emitfx(position=spos, velocity=tuple(c * 10.0 for c in heading),
-              count=24, scale=0.88, spread=0.35, chunk_type='spark')
-    _popup_text('ОТБИТО!', node.position, col, big=True)
+    col = _bright(_color(spaz), 1.0)
+    _ring(spos, col, 1.8, 0.2)
+    bs.emitfx(position=spos, velocity=tuple(c * 7.0 for c in heading),
+              count=14, scale=0.65, spread=0.35, chunk_type='spark')
+    _popup_text('ОТБИТО!', node.position, col)
     _snd('bsm_pingpong_hit', 0.9, spos)
 
 
@@ -5024,11 +4632,9 @@ def _kick_supermine(spaz: Spaz, mine: Bomb) -> None:
     owner = mine.owner
     _unleash(mine.node)
     mine.node.velocity = (facing[0] * 11.0, 3.6, facing[2] * 11.0)
-    bs.emitfx(position=pos, velocity=(facing[0] * 10.0, 4.0, facing[2] * 10.0),
-              count=36, scale=1.0, spread=0.45, chunk_type='spark')
-    _prism_burst(pos, _SUPERMINE_COL, radius=3.4, duration=0.30,
-                 rings=2, confetti=8, smoke=False)
-    _flash(pos, (1.85, 0.55, 0.18), 0.95, 1.45, 1.65, 0.25)
+    bs.emitfx(position=pos, velocity=(facing[0] * 6.0, 3.0, facing[2] * 6.0),
+              count=24, scale=0.8, spread=0.35, chunk_type='spark')
+    _flash(pos, _SUPERMINE_COL, 0.6, 0.9, 1.15, 0.2)
     _snd('bsm_mine_kick', 1.0, pos)
     _snd('bsm_impact_launch', 0.7, pos)
 
@@ -5046,9 +4652,6 @@ def _kick_supermine(spaz: Spaz, mine: Bomb) -> None:
             owner=owner,
         ).autoretain()
         bs.timer(0.35, bs.WeakCallStrict(extra.arm))
-        _ring(mpos, (1.85, 0.55, 0.20), 2.2, 0.24, peak_opacity=0.82)
-        bs.emitfx(position=mpos, velocity=(0.0, 3.0, 0.0), count=10,
-                  scale=0.72, spread=0.25, chunk_type='spark')
         _snd('bsm_mine_deploy', 0.7, mpos)
 
     for dt in (0.15, 0.30, 0.45):
@@ -5080,51 +4683,47 @@ def _activate_supermine(mine: Bomb, kicked: bool = False) -> None:
 
     _spread_mines(mine, big=False, ring_dist=2.3)
     _snd('bsm_supermine_arm', 1.0, pos)
-    _popup_text('СУПЕРМИНА!', pos, (1.0, 0.35, 0.15), big=True)
-    _flash(pos, (1.9, 0.48, 0.18), 1.15, 1.9, 1.85, 0.42)
-    _prism_burst(pos, (1.9, 0.48, 0.18), radius=rad * 1.9, duration=0.38,
-                 rings=3, confetti=10, smoke=False)
+    _popup_text('СУПЕРМИНА!', pos, (0.98, 0.36, 0.12), big=True)
+    _flash(pos, _SUPERMINE_COL, 0.72, 1.05, 0.95, 0.3)
 
-    # Vivid fiery cyber-sigil sensor ring & volumetric beacon light.
+    # Dark-backed crimson tactical perimeter ring (crisp & readable, zero glare).
     ring = bs.newnode(
         'locator',
         owner=mnode,
         attrs={
             'shape': 'circleOutline',
             'position': pos,
-            'color': (1.85, 0.38, 0.18),
-            'opacity': 0.72,
-            'draw_beauty': False,
-            'additive': True,
+            'color': (0.92, 0.18, 0.10),
+            'opacity': 0.50,
+            'draw_beauty': True,
+            'additive': False,
         },
     )
     mnode.connectattr('position', ring, 'position')
     bs.animate_array(ring, 'size', 1,
-                     {0: [0.4], 0.25: [rad * 2.1], 1.1: [rad * 1.92],
-                      1.95: [rad * 2.12]}, loop=True)
-    bs.animate(ring, 'opacity', {0: 0.48, 0.75: 0.85, 1.5: 0.48}, loop=True)
+                     {0: [0.4], 0.25: [rad * 2.0], 1.1: [rad * 1.9],
+                      1.95: [rad * 2.05]}, loop=True)
+    bs.animate(ring, 'opacity', {0: 0.36, 0.85: 0.56, 1.7: 0.36}, loop=True)
 
-    # Rotating tactical cross of 12 vivid orange-crimson-magenta runes.
+    # Slowly rotating tactical cross inside the sensor radius.
     inner_ring = bs.newnode(
         'locator',
         owner=mnode,
         attrs={
             'shape': 'circleOutline',
             'position': pos,
-            'color': (1.9, 0.92, 0.22),
-            'opacity': 0.56,
-            'size': [rad * 1.15],
-            'draw_beauty': False,
-            'additive': True,
+            'color': (0.98, 0.56, 0.14),
+            'opacity': 0.38,
+            'size': [rad * 1.1],
+            'draw_beauty': True,
+            'additive': False,
         },
     )
     mnode.connectattr('position', inner_ring, 'position')
     cross_dashes: list[tuple[bs.Node, float, float]] = []
     for axis in range(4):
         base_ang = axis * (math.pi / 2.0)
-        for frac, dcol in ((0.35, (1.9, 1.25, 0.25)),
-                           (0.62, (1.9, 0.48, 0.18)),
-                           (0.88, (1.85, 0.25, 0.78))):
+        for frac in (0.45, 0.80):
             dash = bs.newnode(
                 'locator',
                 owner=mnode,
@@ -5132,14 +4731,14 @@ def _activate_supermine(mine: Bomb, kicked: bool = False) -> None:
                     'shape': 'circle',
                     'position': (
                         pos[0] + math.cos(base_ang) * rad * frac,
-                        pos[1] + 0.08,
+                        pos[1] + 0.06,
                         pos[2] + math.sin(base_ang) * rad * frac,
                     ),
-                    'color': dcol,
-                    'opacity': 0.78,
-                    'size': [0.28],
-                    'draw_beauty': False,
-                    'additive': True,
+                    'color': (0.98, 0.56, 0.14) if frac < 0.6 else (0.92, 0.18, 0.10),
+                    'opacity': 0.62,
+                    'size': [0.22],
+                    'draw_beauty': True,
+                    'additive': False,
                 },
             )
             cross_dashes.append((dash, base_ang, rad * frac))
@@ -5152,16 +4751,16 @@ def _activate_supermine(mine: Bomb, kicked: bool = False) -> None:
         'light',
         owner=mnode,
         attrs={
-            'color': (1.85, 0.42, 0.18),
-            'radius': 0.65,
-            'intensity': 0.85,
+            'color': _SUPERMINE_COL,
+            'radius': 0.25,
+            'intensity': 0.32,
             'height_attenuated': False,
             'lights_volumes': True,
-            'volume_intensity_scale': 0.95,
+            'volume_intensity_scale': 0.32,
         },
     )
     mnode.connectattr('position', beacon, 'position')
-    bs.animate(beacon, 'intensity', {0: 0.45, 0.32: 1.25, 0.64: 0.45}, loop=True)
+    bs.animate(beacon, 'intensity', {0: 0.22, 0.4: 0.44, 0.8: 0.22}, loop=True)
 
     state: dict[str, Any] = {'locked': False, 'ring': ring, 't0': bs.time()}
 
@@ -5173,14 +4772,14 @@ def _activate_supermine(mine: Bomb, kicked: bool = False) -> None:
                 _clean_supermine_fx(mine)
             return
         mpos = mnode.position
-        rot = (bs.time() - state['t0']) * 1.1
-        pulse_op = 0.58 + 0.28 * math.sin(rot * 5.0)
-        for idx, (dash, base_ang, dist) in enumerate(cross_dashes):
+        rot = (bs.time() - state['t0']) * 0.7
+        pulse_op = 0.28 + 0.14 * math.sin(rot * 4.5)
+        for dash, base_ang, dist in cross_dashes:
             if dash:
-                ang = base_ang + (rot if idx % 3 != 1 else -rot * 1.2)
+                ang = base_ang + rot
                 dash.position = (
                     mpos[0] + math.cos(ang) * dist,
-                    mpos[1] + 0.08 + 0.05 * math.sin(rot * 4.0 + idx),
+                    mpos[1] + 0.06,
                     mpos[2] + math.sin(ang) * dist,
                 )
                 dash.opacity = pulse_op
@@ -5264,11 +4863,11 @@ def _supermine_lock(mine: Bomb, rad: float, ring: bs.Node,
                     'position': tuple(
                         mpos[k] + (tpos[k] - mpos[k]) * frac for k in range(3)
                     ),
-                    'color': (1.9, 0.22, 0.45) if i % 2 else (1.9, 0.62, 0.18),
-                    'opacity': 0.92,
-                    'size': [0.28],
-                    'draw_beauty': False,
-                    'additive': True,
+                    'color': (0.94, 0.16, 0.10),
+                    'opacity': 0.85,
+                    'size': [0.22],
+                    'draw_beauty': True,
+                    'additive': False,
                 },
             )
             bs.animate(
@@ -5333,24 +4932,25 @@ def _supermine_detonate(mine: Bomb) -> None:
     source = mine.get_source_player(bs.Player)
     owner = mine.owner
 
-    _rainbow_explosion(pos, 3.8, (1.9, 0.45, 0.15), plumes=4, big=True)
-    _flash(pos, (1.9, 0.52, 0.18), 1.65, 2.5, 2.2, 0.55)
-    _prism_burst(pos, (1.9, 0.45, 0.15), radius=9.2, duration=0.46,
-                 rings=3, confetti=16, smoke=True)
-    _pillar(pos, (1.9, 0.42, 0.15), height=8.2, width=2.8, rings=7,
-            duration=0.58, secondary=(1.85, 0.25, 0.92))
-    _chroma_pulse((1.45, 0.78, 0.58), 0.22)
-    _starburst(pos, (1.9, 0.55, 0.18), rays=16, speed=18.0, scale=1.15,
-               chunk='spark', fairydust=True)
-    bs.emitfx(position=pos, velocity=(0, 12, 0), count=85, scale=1.25,
-              spread=2.6, chunk_type='spark')
-    bs.emitfx(position=pos, velocity=(0, 9, 0), count=32, scale=0.95,
-              spread=2.0, chunk_type='rock')
-    scorch = bs.newnode('scorch', attrs={'position': pos, 'size': 3.2,
+    expl = bs.newnode('explosion', attrs={
+        'position': pos, 'radius': 3.6, 'color': _SUPERMINE_COL, 'big': True})
+    bs.timer(1.4, bs.CallStrict(_safe_del, expl))
+    _flash(pos, _SUPERMINE_COL, 1.05, 1.5, 1.1, 0.38)
+    _dark_ring(pos, (0.42, 0.14, 0.06), 8.2, 0.38, peak_opacity=0.72)
+    _ring(pos, (0.98, 0.52, 0.14), 7.5, 0.32, peak_opacity=0.46)
+    _tint_nudge((1.10, 0.94, 0.86), 0.16)
+    bs.emitfx(position=pos, emit_type='distortion', spread=3.2 * FX_STRENGTH)
+    bs.emitfx(position=pos, velocity=(0, 9, 0), count=55, scale=1.08,
+              spread=2.2, chunk_type='spark')
+    bs.emitfx(position=pos, velocity=(0, 7, 0), count=28, scale=0.88,
+              spread=1.6, chunk_type='rock')
+    bs.emitfx(position=pos, velocity=(0, 2.5, 0), count=4,
+              emit_type='tendrils', tendril_type='smoke')
+    scorch = bs.newnode('scorch', attrs={'position': pos, 'size': 2.8,
                                          'big': True})
     bs.animate(scorch, 'presence', {4.0: 1.0, 12.0: 0.0})
     bs.timer(12.0, bs.CallStrict(_safe_del, scorch))
-    # 6 radial volcanic lava cracks crawling outward (60 deg apart).
+    # 4 radial seismic ground fissure cracks crawling outward (90 deg apart).
     crack_base = random.uniform(0.0, 2.0 * math.pi)
     act = bs.getactivity(doraise=False)
     act_ref = weakref.ref(act) if act is not None else None
@@ -5358,24 +4958,25 @@ def _supermine_detonate(mine: Bomb) -> None:
     def _crack_step(ang: float, step: int) -> None:
         if act_ref is not None and bs.getactivity(doraise=False) is not act_ref():
             return
-        cpos = (pos[0] + math.cos(ang) * 1.35 * step,
-                pos[1], pos[2] + math.sin(ang) * 1.35 * step)
+        cpos = (pos[0] + math.cos(ang) * 1.25 * step,
+                pos[1], pos[2] + math.sin(ang) * 1.25 * step)
         sc = bs.newnode(
             'scorch',
-            attrs={'position': cpos, 'size': 0.75 + 0.14 * step, 'big': False},
+            attrs={'position': cpos, 'size': 0.7 + 0.14 * step, 'big': False},
         )
         bs.animate(sc, 'presence', {2.5: 1.0, 7.0: 0.0})
         bs.timer(7.1, bs.CallStrict(_safe_del, sc))
-        _ring(cpos, (1.9, 0.85, 0.18) if step % 2 else (1.85, 0.25, 0.78),
-              1.6 + 0.35 * step, 0.26, peak_opacity=0.82)
-        bs.emitfx(position=cpos, velocity=(0, 5.8, 0), count=10, scale=0.72,
-                  spread=0.3, chunk_type='spark' if step % 2 else 'rock')
+        bs.emitfx(position=cpos, velocity=(0, 4.6, 0), count=8, scale=0.62,
+                  spread=0.25, chunk_type='rock')
+        if step == 3:
+            bs.emitfx(position=cpos, velocity=(0, 3.0, 0), count=6, scale=0.55,
+                      spread=0.2, chunk_type='spark')
 
-    for arm in range(6):
-        ang = crack_base + arm * (2.0 * math.pi / 6.0)
+    for arm in range(4):
+        ang = crack_base + arm * (2.0 * math.pi / 4.0)
         for step in (1, 2, 3):
             bs.timer(0.055 * step, bs.CallStrict(_crack_step, ang, step))
-    _shake(4.6)
+    _shake(3.9)
     _snd('bsm_supermine_boom', 1.0, pos)
 
     for node in bs.getnodes():
@@ -5409,14 +5010,15 @@ def _supermine_detonate(mine: Bomb) -> None:
                 hit_subtype='normal',
             ))
 
-    # Stage 2: Seismic chromatic aftershock wave.
+    # Stage 2: Flat seismic amber-dust ground shockwave.
     def _aftershock() -> None:
-        _prism_burst(pos, (1.9, 0.95, 0.22),
-                     radius=SUPERMINE_AFTERSHOCK_RADIUS * 2.25,
-                     duration=0.40, rings=3, confetti=12, smoke=True)
-        bs.emitfx(position=pos, velocity=(0, 7, 0), count=28, scale=0.88,
-                  spread=3.0, chunk_type='rock')
-        _shake(2.6)
+        _dark_ring(pos, (0.48, 0.28, 0.12), SUPERMINE_AFTERSHOCK_RADIUS * 2.1,
+                   0.38, peak_opacity=0.65)
+        _ring(pos, (0.98, 0.62, 0.20), SUPERMINE_AFTERSHOCK_RADIUS * 1.95,
+              0.32, peak_opacity=0.42)
+        bs.emitfx(position=pos, velocity=(0, 5.5, 0), count=22, scale=0.78,
+                  spread=2.8, chunk_type='rock')
+        _shake(2.2)
         for node in bs.getnodes():
             if not node or node == owner or node.getnodetype() != 'spaz':
                 continue
@@ -5716,33 +5318,33 @@ def _sticky_300_nova(bomb: Bomb, blast: Blast, grabbed_refs: list,
         return
     pos = blast.node.position
     _snd('bsm_slime_nova', 1.0, pos)
-    toxic = (0.45, 1.9, 0.25)
-    acid = (0.28, 1.82, 1.35)
-    uv = (1.35, 0.28, 1.9)
-    _rainbow_explosion(pos, 3.2, toxic, plumes=4, big=True)
-    _prism_burst(pos, toxic, radius=TENTACLE_300_RANGE * 2.0, duration=0.48,
-                 rings=3, confetti=16, smoke=True)
-    _pillar(pos, toxic, height=7.2, width=2.5, rings=6, duration=0.55, secondary=uv)
-    _chroma_pulse((0.76, 1.38, 0.78), 0.18)
-    bs.emitfx(position=pos, velocity=(0, 8, 0), count=72, scale=1.18,
-              spread=2.2, chunk_type='slime')
-    try:
-        bs.emitfx(position=pos, velocity=(0, 6.5, 0), count=30, scale=1.05,
-                  spread=2.2, emit_type='fairydust')
-    except Exception:
-        pass
-    # Lingering glossy neon bio-slime splat on the ground.
+    expl = bs.newnode('explosion', attrs={
+        'position': pos, 'radius': 2.6, 'color': _SLIME_300, 'big': False})
+    bs.timer(1.1, bs.CallStrict(_safe_del, expl))
+    _dark_ring(pos, (0.09, 0.34, 0.06), TENTACLE_300_RANGE * 1.9, 0.42, peak_opacity=0.68)
+    _ring(pos, _SLIME_300, TENTACLE_300_RANGE * 1.75, 0.36, peak_opacity=0.44)
+    nlight = bs.newnode('light', attrs={
+        'position': pos, 'color': _SLIME_300, 'radius': 2.1, 'intensity': 0.52,
+        'height_attenuated': False, 'lights_volumes': True,
+        'volume_intensity_scale': 0.42})
+    bs.animate(nlight, 'intensity', {0.0: 0.52, 0.55: 0.0})
+    bs.timer(0.6, bs.CallStrict(_safe_del, nlight))
+    bs.emitfx(position=pos, velocity=(0, 6.5, 0), count=56, scale=1.05,
+              spread=1.9, chunk_type='slime')
+    bs.emitfx(position=pos, velocity=(0, 1.8, 0), count=3,
+              emit_type='tendrils', tendril_type='thin_smoke')
+    # Lingering glossy green bio-slime splat on the ground.
     try:
         splat_y = pos[1] - 0.55
-        bs.emitfx(position=(pos[0], splat_y, pos[2]), velocity=(0, 1.2, 0),
-                  count=16, scale=1.15, spread=1.3, chunk_type='slime',
+        bs.emitfx(position=(pos[0], splat_y, pos[2]), velocity=(0, 1.0, 0),
+                  count=10, scale=0.95, spread=1.1, chunk_type='slime',
                   emit_type='stickers')
-        for i in range(10):
-            ang = 2.0 * math.pi * i / 10.0
+        for i in range(8):
+            ang = 2.0 * math.pi * i / 8.0
             bs.emitfx(
-                position=(pos[0] + math.cos(ang) * 2.2, splat_y,
-                          pos[2] + math.sin(ang) * 2.2),
-                velocity=(0, 0.9, 0), count=4, scale=0.88, spread=0.5,
+                position=(pos[0] + math.cos(ang) * 1.9, splat_y,
+                          pos[2] + math.sin(ang) * 1.9),
+                velocity=(0, 0.8, 0), count=3, scale=0.75, spread=0.45,
                 chunk_type='slime', emit_type='stickers',
             )
     except Exception:
@@ -5808,25 +5410,23 @@ def _start_tentacle(bomb: Bomb) -> None:
             attrs={
                 'shape': 'circleOutline',
                 'position': start,
-                'color': (0.45, 1.9, 0.25),
-                'opacity': 0.78,
-                'draw_beauty': False,
-                'additive': True,
+                'color': (0.16, 0.62, 0.10),
+                'opacity': 0.56,
+                'draw_beauty': True,
+                'additive': False,
             },
         )
         bnode.connectattr('position', vring, 'position')
         bs.animate_array(vring, 'size', 1,
-                         {0: [reach * 2.0], 0.35: [reach * 1.48],
-                          0.7: [reach * 2.0]}, loop=True)
+                         {0: [reach * 1.95], 0.4: [reach * 1.5],
+                          0.8: [reach * 1.95]}, loop=True)
         vlight = bs.newnode('light', owner=bomb.node, attrs={
-            'color': (0.55, 1.9, 0.35), 'radius': 2.0, 'intensity': 1.15,
+            'color': _SLIME_300, 'radius': 0.8, 'intensity': 0.36,
             'height_attenuated': False, 'lights_volumes': True,
-            'volume_intensity_scale': 1.0})
+            'volume_intensity_scale': 0.38})
         bnode.connectattr('position', vlight, 'position')
         bomb._bst_vortex_ring = vring  # type: ignore[attr-defined]
-        _prism_burst(start, (0.45, 1.9, 0.25), radius=reach * 1.6,
-                     duration=0.35, rings=2, confetti=10, smoke=True)
-        _popup_text('БИО-ВОРОНКА!', start, (0.5, 1.0, 0.22), big=True)
+        _popup_text('БИО-ВОРОНКА!', start, _SLIME_300)
 
     # Grabbed enemies, in order of capture: node -> reeled in yet?
     grabbed: dict = {}
@@ -5897,42 +5497,26 @@ def _start_tentacle(bomb: Bomb) -> None:
 
         # Bomb and victims pull on each other.
         state['slime_tick'] += 1
-        # 300% swirling 4-arm bio-aurora galaxy spiral sweeping across 5.5 m!
+        # 300% swirling bog spiral of slime droplets sweeping across 5.5 m.
         if is_300 and state['slime_tick'] % 2 == 0:
-            arm_base = tnow * 4.4
-            vr = getattr(bomb, '_bst_vortex_ring', None)
-            if vr:
-                vr.color = _hsv(0.28 + 0.14 * math.sin(tnow * 2.5), 0.96, 1.85)
-            for arm in range(4):
-                for frac in (0.42, 0.86):
-                    a = arm_base + arm * (2.0 * math.pi / 4.0) + frac * 1.8
+            arm_base = tnow * 3.8
+            for arm in range(3):
+                for frac in (0.45, 0.88):
+                    a = arm_base + arm * (2.0 * math.pi / 3.0) + frac * 1.6
                     rad = reach * frac
                     spos = (
                         bpos[0] + math.cos(a) * rad,
-                        bpos[1] - 0.14,
+                        bpos[1] - 0.18,
                         bpos[2] + math.sin(a) * rad,
                     )
                     bs.emitfx(
                         position=spos,
-                        velocity=(-math.cos(a) * 3.0, 1.0, -math.sin(a) * 3.0),
-                        count=2,
-                        scale=0.72 if frac > 0.6 else 0.58,
-                        spread=0.12,
+                        velocity=(-math.cos(a) * 2.2, 0.7, -math.sin(a) * 2.2),
+                        count=1,
+                        scale=0.58 if frac > 0.6 else 0.48,
+                        spread=0.10,
                         chunk_type='slime',
                     )
-                    if frac > 0.6:
-                        try:
-                            bs.emitfx(
-                                position=spos,
-                                velocity=(-math.cos(a) * 2.4, 1.4, -math.sin(a) * 2.4),
-                                count=1, scale=0.68, spread=0.1,
-                                emit_type='fairydust',
-                            )
-                        except Exception:
-                            pass
-            if state['slime_tick'] % 6 == 0:
-                bs.emitfx(position=bpos, count=1, emit_type='tendrils',
-                          tendril_type='thin_smoke')
         for node in victims:
             tpos = node.position_center
             slist = suction_beads.get(node)
@@ -6138,9 +5722,9 @@ def _fire_whip(spaz: Spaz) -> None:
     beads = _tentacle_beads(start, max(_WHIP_BODY, _WHIP_SEGMENTS),
                             0.52 if is_300 else 0.45, 0.18, None, color=col)
     head_light = bs.newnode('light', attrs={
-        'position': start, 'color': col, 'radius': 0.72 if is_300 else 0.42,
-        'intensity': 1.25 if is_300 else 0.85, 'height_attenuated': False,
-        'lights_volumes': True, 'volume_intensity_scale': 1.0})
+        'position': start, 'color': col, 'radius': 0.25 if is_300 else 0.16,
+        'intensity': 0.42 if is_300 else 0.30, 'height_attenuated': False,
+        'lights_volumes': True, 'volume_intensity_scale': 0.35})
     source = spaz.source_player
     glide = _glider(head_light, start)
     crawl_spd = WHIP_300_CRAWL_SPEED if is_300 else WHIP_CRAWL_SPEED
@@ -6223,11 +5807,10 @@ def _fire_whip(spaz: Spaz) -> None:
                 spread=0.06,
                 chunk_type='slime',
             )
-        _ring(victim_node.position, (0.35, 1.85, 0.28), 2.5, 0.28, peak_opacity=0.88)
+        _dark_ring(victim_node.position, (0.10, 0.38, 0.06), 2.1, 0.26, peak_opacity=0.66)
         _snd('bsm_slime_grab', 1.0, vpos)
         if is_300:
-            _prism_burst(victim_node.position, (0.45, 1.9, 0.25), radius=4.4,
-                         duration=0.35, rings=2, confetti=10, smoke=True)
+            _dark_ring(victim_node.position, _SLIME_300, 3.8, 0.35, peak_opacity=0.62)
             bs.timer(WHIP_FUSE, bs.CallStrict(_snd, 'bsm_slime_nova', 0.9, vpos))
 
         blast = 1.2 + min(1.0, charge / 1000.0)
@@ -6379,20 +5962,12 @@ def _fire_whip(spaz: Spaz) -> None:
                     w_tick = int(tnow / _TICK)
                     bs.emitfx(
                         position=head,
-                        velocity=(0, 1.8, 0),
-                        count=5 if is_300 else 3,
-                        scale=0.88 if w_tick % 4 == 0 else 0.58,
-                        spread=0.20,
+                        velocity=(0, 1.0, 0),
+                        count=3,
+                        scale=0.74 if w_tick % 4 == 0 else 0.42,
+                        spread=0.14,
                         chunk_type='slime',
                     )
-                    if is_300 and w_tick % 4 == 0:
-                        try:
-                            bs.emitfx(
-                                position=head, velocity=(0, 2.2, 0), count=2,
-                                scale=0.78, spread=0.16, emit_type='fairydust',
-                            )
-                        except Exception:
-                            pass
                     try:
                         bs.emitfx(
                             position=(head[0], head[1] + 0.02, head[2]),
@@ -6779,13 +6354,13 @@ def _start_nuke(spaz: Spaz) -> None:
     light = bs.newnode(
         'light',
         owner=node,
-        attrs={'color': (1.85, 0.32, 0.15), 'radius': 0.8,
+        attrs={'color': (0.98, 0.26, 0.10), 'radius': 0.45,
                'height_attenuated': False, 'lights_volumes': True,
-               'volume_intensity_scale': 1.0},
+               'volume_intensity_scale': 0.42},
     )
     node.connectattr('position_center', light, 'position')
-    bs.animate(light, 'intensity', {0: 0.65, 0.22: 1.95, 0.44: 0.65}, loop=True)
-    bs.animate(light, 'radius', {0: 0.8, NUKE_COUNTDOWN: 2.6})
+    bs.animate(light, 'intensity', {0: 0.32, 0.25: 0.72, 0.5: 0.32}, loop=True)
+    bs.animate(light, 'radius', {0: 0.45, NUKE_COUNTDOWN: 1.3})
     _seq(node.position, (0, 'bsm_nuke_alarm', 1.0), (0, 'announce_three', 1.0),
          (NUKE_COUNTDOWN - 2.0, 'announce_two', 1.0),
          (NUKE_COUNTDOWN - 1.0, 'announce_one', 1.0),
@@ -6828,34 +6403,26 @@ def _start_nuke(spaz: Spaz) -> None:
                 vo[1] + (0.24 - vo[1]) * mix,
                 vo[2] + (0.16 - vo[2]) * mix,
             )
-            # Energy + fairydust sucked into them from all around.
+            # Energy sucked into them from all around.
             pos = node.position_center
-            ang = tnow * 11.0
-            for arm in range(2):
-                a = ang + arm * math.pi
-                out = (math.cos(a) * 2.6, 0.7 * math.sin(a * 1.7),
-                       math.sin(a) * 2.6)
-                bs.emitfx(position=tuple(pos[k] + out[k] for k in range(3)),
-                          velocity=tuple(-out[k] * 3.8 for k in range(3)),
-                          count=4, scale=0.88, spread=0.06, chunk_type='spark')
-            try:
-                bs.emitfx(position=tuple(pos[k] + out[k] * 0.9 for k in range(3)),
-                          velocity=tuple(-out[k] * 3.2 for k in range(3)),
-                          count=3, scale=0.82, spread=0.08, emit_type='fairydust')
-            except Exception:
-                pass
-            # Rising neon-crimson-gold warning rings every ~0.35 s!
-            if int(tnow * 20) % 7 == 0:
+            ang = tnow * 9.0
+            out = (math.cos(ang) * 2.0, 0.6 * math.sin(ang * 1.7),
+                   math.sin(ang) * 2.0)
+            bs.emitfx(position=tuple(pos[k] + out[k] for k in range(3)),
+                      velocity=tuple(-out[k] * 3.0 for k in range(3)),
+                      count=3, scale=0.7, spread=0.05, chunk_type='spark')
+            # Rising dark soot/amber ring every ~0.5 s during countdown.
+            if int(tnow * 20) % 10 == 0:
                 try:
                     fpos = node.position
                     sring = bs.newnode(
                         'locator',
                         attrs={
                             'shape': 'circleOutline',
-                            'color': (1.9, 0.42, 0.18) if int(tnow * 20) % 14 == 0 else (1.9, 1.32, 0.25),
-                            'opacity': 0.82,
-                            'draw_beauty': False,
-                            'additive': True,
+                            'color': (0.42, 0.26, 0.18) if int(tnow * 20) % 20 == 0 else (0.92, 0.36, 0.12),
+                            'opacity': 0.52,
+                            'draw_beauty': True,
+                            'additive': False,
                         },
                     )
                     scomb = bs.newnode('combine', owner=sring,
@@ -6864,11 +6431,11 @@ def _start_nuke(spaz: Spaz) -> None:
                     scomb.input0 = fpos[0]
                     scomb.input2 = fpos[2]
                     bs.animate(scomb, 'input1',
-                               {0: fpos[1] + 0.1, 0.75: fpos[1] + 3.8})
+                               {0: fpos[1] + 0.1, 0.85: fpos[1] + 2.4})
                     bs.animate_array(sring, 'size', 1,
-                                     {0: [0.8], 0.75: [4.6]})
-                    bs.animate(sring, 'opacity', {0: 0.82, 0.75: 0.0})
-                    bs.timer(0.8, bs.CallStrict(_safe_del, sring))
+                                     {0: [0.65], 0.85: [3.1]})
+                    bs.animate(sring, 'opacity', {0: 0.52, 0.85: 0.0})
+                    bs.timer(0.9, bs.CallStrict(_safe_del, sring))
                 except Exception:
                     pass
             if int(tnow * 20) % 5 == 0:
@@ -6951,54 +6518,58 @@ def _detonate(spaz: Spaz, gnode: bs.Node, saved: dict) -> None:
         source = spaz.source_player
         bounds = saved['aoi']
 
-        # Chromatic thermonuclear tint wave (gold -> magenta -> cyan -> normal).
+        # Warm golden-amber flare settling back to normal (never blinding white or disco).
         orig = saved['tint']
-        keyframes = [
-            (orig[0] * 1.95, orig[1] * 1.48, orig[2] * 0.72),
-            (orig[0] * 1.55, orig[1] * 0.75, orig[2] * 1.65),
-            (orig[0] * 0.85, orig[1] * 1.45, orig[2] * 1.75),
-            orig,
-        ]
-        steps = 24
+        flash = (orig[0] * 1.32, orig[1] * 1.12, orig[2] * 0.82)
+        steps = 22
         for i in range(steps + 1):
             frac = i / steps
-            seg = min(len(keyframes) - 2, int(frac * (len(keyframes) - 1)))
-            local = frac * (len(keyframes) - 1) - seg
-            a, b = keyframes[seg], keyframes[seg + 1]
-            tint = tuple(a[k] + (b[k] - a[k]) * local for k in range(3))
+            tint = tuple(f + (o - f) * frac for f, o in zip(flash, orig))
             bs.timer(0.1 * i, bs.CallStrict(
                 _nuke_tint_step, gnode, tint, i == steps, saved))
 
-        # Towering bioluminescent fireball + arena-wide neon blossoms!
-        _rainbow_explosion(center, 6.8, (1.95, 0.65, 0.15), plumes=5, big=True)
-        _pillar(center, (1.95, 0.72, 0.18), height=11.5, width=4.6, rings=9,
-                duration=0.85, secondary=(1.85, 0.25, 1.35))
-        _confetti_sparks(center, count=22, radius=10.5, duration=0.95, lift=6.5, dot_size=0.38)
-        for i in range(18):
+        # Authentic fireball core + dark soot mushroom column lit by 2 warm orange tiers.
+        core = bs.newnode('explosion', attrs={
+            'position': center, 'radius': 6.0,
+            'color': (1.0, 0.56, 0.16), 'big': True})
+        bs.timer(2.0, bs.CallStrict(_safe_del, core))
+        for i in range(14):
             epos = (random.uniform(bounds[0], bounds[3]),
-                    center[1] + random.uniform(-0.5, 2.2),
+                    center[1] + random.uniform(-0.5, 1.5),
                     random.uniform(bounds[2], bounds[5]))
-            delay = 0.06 + 0.045 * i
+            delay = 0.08 + 0.04 * i
             bs.timer(delay, bs.CallStrict(_nuke_fire, epos))
-        # 18-layer bioluminescent mushroom cloud (3 volumetric light tiers!).
-        for i in range(18):
-            bs.timer(0.04 * i, bs.CallStrict(
+        # Dark ash stem + glowing orange underside of the cap.
+        for i in range(14):
+            bs.timer(0.045 * i, bs.CallStrict(
                 bs.emitfx,
-                position=(center[0], center[1] + 0.65 * i, center[2]),
-                count=4, emit_type='tendrils',
-                tendril_type='smoke' if i < 12 else 'thin_smoke'))
+                position=(center[0], center[1] + 0.72 * i, center[2]),
+                count=3, emit_type='tendrils', tendril_type='smoke'))
             if i % 2 == 0:
-                bs.timer(0.04 * i, bs.CallStrict(
+                bs.timer(0.045 * i, bs.CallStrict(
                     bs.emitfx,
-                    position=(center[0], center[1] + 0.65 * i, center[2]),
-                    velocity=(0, 5.2, 0), count=5, scale=0.82, spread=0.75,
-                    chunk_type='spark' if i % 4 == 0 else 'rock'))
-        for l_y, l_col, l_rad in (
-            (1.8, (1.95, 0.45, 0.15), 5.5),
-            (6.0, (1.95, 1.35, 0.22), 5.2),
-            (10.5, (1.65, 0.28, 1.9), 6.0),
+                    position=(center[0], center[1] + 0.72 * i, center[2]),
+                    velocity=(0, 3.8, 0), count=4, scale=0.62, spread=0.55,
+                    chunk_type='rock'))
+        under_cap = bs.newnode(
+            'locator',
+            attrs={
+                'shape': 'circle',
+                'position': (center[0], center[1] + 7.4, center[2]),
+                'color': (0.12, 0.10, 0.10),
+                'opacity': 0.0,
+                'size': [6.2],
+                'draw_beauty': False,
+                'additive': False,
+            },
+        )
+        bs.animate(under_cap, 'opacity', {0: 0.0, 0.52: 0.62, 2.6: 0.0})
+        bs.timer(2.7, bs.CallStrict(_safe_del, under_cap))
+        for l_y, l_col, l_rad, l_int in (
+            (1.6, (1.0, 0.42, 0.08), 3.6, 0.85),
+            (8.6, (1.0, 0.58, 0.18), 3.2, 0.70),
         ):
-            tier_lt = bs.newnode(
+            tier_light = bs.newnode(
                 'light',
                 attrs={
                     'position': (center[0], center[1] + l_y, center[2]),
@@ -7006,39 +6577,34 @@ def _detonate(spaz: Spaz, gnode: bs.Node, saved: dict) -> None:
                     'radius': l_rad,
                     'height_attenuated': False,
                     'lights_volumes': True,
-                    'volume_intensity_scale': 1.0,
+                    'volume_intensity_scale': 0.46,
                 },
             )
-            bs.animate(tier_lt, 'intensity', {0: 0.2, 0.4: 2.2, 2.8: 0.0})
-            bs.timer(2.9, bs.CallStrict(_safe_del, tier_lt))
-        under_cap = bs.newnode(
+            bs.animate(tier_light, 'intensity', {0: 0.0, 0.45: l_int, 2.4: 0.0})
+            bs.timer(2.5, bs.CallStrict(_safe_del, tier_light))
+        for i in range(12):
+            ang = 2.0 * math.pi * i / 12
+            bs.timer(0.58, bs.CallStrict(
+                bs.emitfx, position=(center[0] + math.cos(ang) * 2.8,
+                                     center[1] + 9.2,
+                                     center[2] + math.sin(ang) * 2.8),
+                count=2, emit_type='tendrils', tendril_type='smoke'))
+        # Crisp pale Wilson condensation ring aloft expanding cleanly.
+        wilson = bs.newnode(
             'locator',
             attrs={
-                'shape': 'circle',
-                'position': (center[0], center[1] + 8.0, center[2]),
-                'color': (0.28, 0.12, 0.36),
-                'opacity': 0.0,
-                'size': [7.2],
-                'draw_beauty': False,
+                'shape': 'circleOutline',
+                'position': (center[0], center[1] + 3.0, center[2]),
+                'color': (0.86, 0.88, 0.92),
+                'opacity': 0.60,
+                'draw_beauty': True,
                 'additive': False,
             },
         )
-        bs.animate(under_cap, 'opacity', {0: 0.0, 0.48: 0.62, 2.8: 0.0})
-        bs.timer(2.9, bs.CallStrict(_safe_del, under_cap))
-        for i in range(14):
-            ang = 2.0 * math.pi * i / 14
-            bs.timer(0.55, bs.CallStrict(
-                bs.emitfx, position=(center[0] + math.cos(ang) * 3.4,
-                                     center[1] + 10.2,
-                                     center[2] + math.sin(ang) * 3.4),
-                count=3, emit_type='tendrils',
-                tendril_type='ice' if i % 2 else 'smoke'))
-        # Double Wilson condensation rings aloft (cyan + gold).
-        _ring((center[0], center[1] + 3.0, center[2]), (0.35, 1.55, 1.95),
-              18.0, 1.15, peak_opacity=0.88, start_size=1.4)
-        _ring((center[0], center[1] + 5.6, center[2]), (1.95, 1.45, 0.35),
-              15.5, 1.05, peak_opacity=0.82, delay=0.12, start_size=1.2)
-        # Shimmering fairydust + ash fallout across the arena over 3.5 s.
+        bs.animate_array(wilson, 'size', 1, {0: [1.3], 1.15: [16.0]})
+        bs.animate(wilson, 'opacity', {0: 0.60, 0.82: 0.34, 1.15: 0.0})
+        bs.timer(1.2, bs.CallStrict(_safe_del, wilson))
+        # Sparse falling ash drifting across the arena over 3.5 s.
         ash_state = {'step': 0}
         ash_holder: list = []
         ash_act = bs.getactivity(doraise=False)
@@ -7057,18 +6623,17 @@ def _detonate(spaz: Spaz, gnode: bs.Node, saved: dict) -> None:
                     return
                 apos = (
                     random.uniform(bounds[0], bounds[3]),
-                    center[1] + random.uniform(5.0, 8.5),
+                    center[1] + random.uniform(5.0, 7.5),
                     random.uniform(bounds[2], bounds[5]),
                 )
                 bs.emitfx(
                     position=apos,
-                    velocity=(random.uniform(-0.8, 0.8), -1.8,
-                              random.uniform(-0.8, 0.8)),
-                    count=4,
-                    scale=0.58,
-                    spread=1.1,
-                    emit_type='fairydust' if ash_state['step'] % 2 == 0 else 'chunks',
-                    chunk_type='spark' if ash_state['step'] % 3 == 0 else 'rock',
+                    velocity=(random.uniform(-0.6, 0.6), -1.6,
+                              random.uniform(-0.6, 0.6)),
+                    count=2,
+                    scale=0.32,
+                    spread=0.9,
+                    chunk_type='rock' if ash_state['step'] % 2 == 0 else 'sweat',
                 )
             except Exception:
                 stopping = True
@@ -7078,25 +6643,15 @@ def _detonate(spaz: Spaz, gnode: bs.Node, saved: dict) -> None:
 
         ash_holder.append(bs.Timer(0.25, _ash_tick, repeat=True))
         _FX_TIMERS.add(ash_holder[0])
-        # 4 staggered chromatic shock rings rolling over the entire arena!
-        for delay, rcol, opacity in (
-            (0.0, (1.95, 1.35, 0.25), 0.92),
-            (0.09, (1.95, 0.35, 0.22), 0.82),
-            (0.18, (1.75, 0.25, 1.65), 0.74),
-            (0.27, (0.28, 1.55, 1.95), 0.68),
-        ):
-            _ring(center, rcol, 72.0, 1.25, peak_opacity=opacity,
-                  delay=delay, start_size=0.6)
-        bs.emitfx(position=center, emit_type='distortion', spread=18.0)
-        for chunk, count in (('spark', 210), ('rock', 55), ('metal', 45)):
-            bs.emitfx(position=center, velocity=(0, 15, 0), count=count,
-                      scale=1.35, spread=4.8, chunk_type=chunk)
-        try:
-            bs.emitfx(position=center, velocity=(0, 14, 0), count=65,
-                      scale=1.25, spread=4.5, emit_type='fairydust')
-        except Exception:
-            pass
-        scorch = bs.newnode('scorch', attrs={'position': center, 'size': 6.0,
+        # Ground blast waves: dark soot dust wall + warm amber shock edge.
+        _dark_ring(center, (0.28, 0.20, 0.14), 60.0, 1.25, peak_opacity=0.68, start_size=0.6)
+        _ring(center, (0.98, 0.56, 0.20), 58.0, 1.20, peak_opacity=0.45,
+              delay=0.10, start_size=0.6)
+        bs.emitfx(position=center, emit_type='distortion', spread=12.0)
+        for chunk, count in (('spark', 150), ('rock', 40), ('metal', 30)):
+            bs.emitfx(position=center, velocity=(0, 12, 0), count=count,
+                      scale=1.2, spread=4.0, chunk_type=chunk)
+        scorch = bs.newnode('scorch', attrs={'position': center, 'size': 5.0,
                                              'big': True})
         bs.animate(scorch, 'presence', {6.0: 1.0, 20.0: 0.0})
         bs.timer(20.0, bs.CallStrict(_safe_del, scorch))
@@ -7136,16 +6691,10 @@ def _detonate(spaz: Spaz, gnode: bs.Node, saved: dict) -> None:
 
 
 def _nuke_fire(pos: Sequence[float]) -> None:
-    ncol = _prism_color(random.random(), 1.9)
-    expl = bs.newnode('explosion', attrs={'position': pos, 'radius': 3.2,
-                                          'color': ncol, 'big': True})
+    fcol = random.choice(((1.0, 0.58, 0.16), (0.96, 0.40, 0.10), (0.92, 0.28, 0.08)))
+    expl = bs.newnode('explosion', attrs={
+        'position': pos, 'radius': 2.6, 'color': fcol, 'big': True})
     bs.timer(1.5, bs.CallStrict(_safe_del, expl))
-    lt = bs.newnode('light', attrs={
-        'position': pos, 'color': ncol, 'radius': 3.5,
-        'height_attenuated': False, 'lights_volumes': True,
-        'volume_intensity_scale': 1.0})
-    bs.animate(lt, 'intensity', {0.0: 1.65, 0.6: 0.0})
-    bs.timer(0.65, bs.CallStrict(_safe_del, lt))
     _snd(random.choice(('explosion01', 'explosion02', 'explosion03',
                         'explosion04', 'explosion05')), 0.7, pos)
 
@@ -7190,21 +6739,18 @@ def _absorb_ice_bomb(spaz: Spaz, bomb: Bomb) -> None:
     bpos = bomb.node.position
     bomb.handlemessage(bs.DieMessage())  # Consumed, never goes off.
 
-    bs.emitfx(position=bpos, velocity=(0, 6, 0), count=48, scale=1.05,
-              spread=0.65, chunk_type='ice')
+    bs.emitfx(position=bpos, velocity=(0, 4, 0), count=32, scale=0.82,
+              spread=0.5, chunk_type='ice')
     try:
-        bs.emitfx(position=bpos, velocity=(0, 3.0, 0), count=4,
+        bs.emitfx(position=bpos, velocity=(0, 1.8, 0), count=3,
                   emit_type='tendrils', tendril_type='ice')
-        bs.emitfx(position=bpos, velocity=(0, 5.0, 0), count=22, scale=0.95,
-                  spread=0.55, emit_type='fairydust')
     except Exception:
         pass
-    _flash(bpos, (0.35, 1.45, 1.95), 1.4, 2.2, 1.95, 0.45)
-    _prism_burst(spaz.node.position, (0.35, 1.45, 1.95), radius=4.8,
-                 duration=0.40, rings=3, confetti=12, smoke=True)
-    _pillar(spaz.node.position, (0.35, 1.45, 1.95), height=6.8, width=1.8,
-            rings=6, duration=0.52, secondary=(1.05, 0.45, 1.9))
-    _shake(1.6)
+    bs.emitfx(position=bpos, emit_type='distortion', spread=1.0 * FX_STRENGTH)
+    _flash(bpos, _ICE, 0.75, 1.15, 0.95, 0.28)
+    _dark_ring(spaz.node.position, (0.14, 0.36, 0.88), 3.2, 0.32, peak_opacity=0.62)
+    _ring(spaz.node.position, (0.68, 0.88, 1.0), 2.9, 0.28, peak_opacity=0.42)
+    _shake(1.0)
     _snd('bsm_ice_absorb', 1.0, bpos)
     _snd('freeze', 1.0, bpos)
     _snd('hiss', 0.8, bpos)
@@ -7220,22 +6766,19 @@ def _absorb_ice_bomb(spaz: Spaz, bomb: Bomb) -> None:
 
 
 def _update_ice_crystals(orb: Bomb, bpos: Sequence[float], tnow: float) -> None:
-    """Revolve 4 aurora ice crystal markers around a flying ice orb."""
+    """Revolve 3 small orbiting ice crystal markers around a flying ice orb."""
     crystals = getattr(orb, '_bst_ice_crystals', ())
     if not crystals:
         return
-    base = tnow * 7.8
-    nc = len(crystals)
+    base = tnow * 6.5
     for i, cr in enumerate(crystals):
         if cr:
-            ang = base + i * (2.0 * math.pi / nc)
+            ang = base + i * (2.0 * math.pi / 3.0)
             cr.position = (
-                bpos[0] + math.cos(ang) * 0.72,
-                bpos[1] + 0.28 * math.sin(ang * 1.7 + i),
-                bpos[2] + math.sin(ang) * 0.72,
+                bpos[0] + math.cos(ang) * 0.62,
+                bpos[1] + 0.22 * math.sin(ang * 1.5),
+                bpos[2] + math.sin(ang) * 0.62,
             )
-            cr.color = _hsv(0.50 + 0.24 * (0.5 + 0.5 * math.sin(tnow * 3.5 + i)),
-                            0.92, 1.85)
 
 
 def _fire_ice_orb(spaz: Spaz) -> None:
@@ -7264,7 +6807,7 @@ def _fire_ice_orb(spaz: Spaz) -> None:
     orb.hit_subtype = 'normal'
     orb._bst_ice_owner = node  # type: ignore[attr-defined]
     orb._bst_ice_route = route  # type: ignore[attr-defined]
-    # 4 orbiting aurora crystal markers + volumetric cryo light.
+    # 3 crisp solid cyan/cobalt crystal markers orbiting the ice orb.
     if orb.node:
         orb._bst_ice_crystals = [  # type: ignore[attr-defined]
             bs.newnode(
@@ -7273,19 +6816,19 @@ def _fire_ice_orb(spaz: Spaz) -> None:
                 attrs={
                     'shape': 'circle',
                     'position': start,
-                    'color': (0.35, 1.48, 1.92),
-                    'opacity': 0.94,
-                    'size': [0.32],
-                    'draw_beauty': False,
-                    'additive': True,
+                    'color': (0.28, 0.74, 1.0) if ci % 2 == 0 else (0.14, 0.42, 0.92),
+                    'opacity': 0.80,
+                    'size': [0.24],
+                    'draw_beauty': True,
+                    'additive': False,
                 },
             )
-            for _ in range(4)
+            for ci in range(3)
         ]
         orb_lt = bs.newnode('light', owner=orb.node, attrs={
-            'color': (0.35, 1.42, 1.95), 'radius': 0.95, 'intensity': 1.25,
+            'color': _ICE, 'radius': 0.42, 'intensity': 0.38,
             'height_attenuated': False, 'lights_volumes': True,
-            'volume_intensity_scale': 1.0})
+            'volume_intensity_scale': 0.38})
         orb.node.connectattr('position', orb_lt, 'position')
     else:
         orb._bst_ice_crystals = []  # type: ignore[attr-defined]
@@ -7296,9 +6839,8 @@ def _fire_ice_orb(spaz: Spaz) -> None:
         state['speed'] = ICE_ORB_SPEED
         state['vel'] = tuple(c * ICE_ORB_SPEED for c in facing)
         orb.node.velocity = state['vel']
-    _flash(start, (0.35, 1.42, 1.95), 1.05, 1.65, 1.75, 0.28)
-    _prism_burst(start, (0.35, 1.42, 1.95), radius=3.2, duration=0.30,
-                 rings=2, confetti=8, smoke=False)
+    _flash(start, _ICE, 0.65, 0.9, 1.05, 0.2)
+    _ring(start, _ICE, 2.0, 0.25)
     _seq(start, (0, 'bsm_ice_orb_fire', 0.9), (0, 'laser', 0.7),
          (0.02, 'swip2', 0.8))
 
@@ -7367,20 +6909,20 @@ def _give_ice_fists(spaz: Spaz, duration: float) -> None:
             'light',
             owner=node,
             attrs={
-                'color': (0.35, 1.45, 1.95),
-                'radius': 0.55,
+                'color': _ICE,
+                'radius': 0.25,
                 'height_attenuated': False,
                 'lights_volumes': True,
-                'volume_intensity_scale': 1.0,
+                'volume_intensity_scale': 0.32,
             },
         )
         node.connectattr('position_center', light, 'position')
-        bs.animate(light, 'intensity', {0: 0.65, 0.4: 1.2, 0.8: 0.65},
+        bs.animate(light, 'intensity', {0: 0.22, 0.5: 0.38, 1.0: 0.22},
                    loop=True)
         spaz._bst_ice_nodes = [light]
-        # Frosty electric highlight for the duration.
+        # Clean frosty rim highlight.
         spaz._bst_old_highlight = node.highlight
-        node.highlight = (0.55, 1.15, 1.9)
+        node.highlight = (0.55, 0.88, 1.25)
     spaz._bst_ice_fx_timer = bs.Timer(
         0.15, _wcall(_ice_fists_tick, spaz), repeat=True
     )
@@ -7393,14 +6935,8 @@ def _give_ice_fists(spaz: Spaz, duration: float) -> None:
 def _ice_fists_tick(spaz: Spaz) -> None:
     node = spaz.node
     if node:
-        pos = node.position_center
-        bs.emitfx(position=pos, velocity=(0, 2.0, 0), count=3,
-                  scale=0.62, spread=0.22, chunk_type='ice')
-        try:
-            bs.emitfx(position=pos, velocity=(0, 1.8, 0), count=1,
-                      scale=0.65, spread=0.18, emit_type='fairydust')
-        except Exception:
-            pass
+        bs.emitfx(position=node.position_center, velocity=(0, 1, 0), count=1,
+                  scale=0.4, spread=0.1, chunk_type='ice')
 
 
 def _end_ice_fists(spaz: Spaz) -> None:
@@ -7414,7 +6950,7 @@ def _end_ice_fists(spaz: Spaz) -> None:
     if node:
         if (spaz._bst_old_highlight is not None
                 and all(abs(a - b) < 1e-3
-                        for a, b in zip(node.highlight, (0.55, 1.15, 1.9)))):
+                        for a, b in zip(node.highlight, (0.55, 0.88, 1.25)))):
             node.highlight = spaz._bst_old_highlight
         _snd('hiss', 0.6, node.position)
     spaz._bst_old_highlight = None
@@ -7434,18 +6970,15 @@ def _ice_punch(victim_node: bs.Node) -> None:
         return
     pos = victim_node.position_center
     victim_node.handlemessage(bs.FreezeMessage(time=ICE_FISTS_FREEZE))
-    bs.emitfx(position=pos, velocity=(0, 5, 0), count=32, scale=0.88,
-              spread=0.55, chunk_type='ice')
+    bs.emitfx(position=pos, velocity=(0, 3.6, 0), count=20, scale=0.72,
+              spread=0.45, chunk_type='ice')
     try:
-        bs.emitfx(position=pos, velocity=(0, 2.6, 0), count=3,
+        bs.emitfx(position=pos, velocity=(0, 1.5, 0), count=2,
                   emit_type='tendrils', tendril_type='ice')
-        bs.emitfx(position=pos, velocity=(0, 4.0, 0), count=14, scale=0.85,
-                  spread=0.4, emit_type='fairydust')
     except Exception:
         pass
-    _flash(pos, (0.35, 1.45, 1.95), 1.15, 1.65, 1.85, 0.32)
-    _prism_burst(pos, (0.35, 1.45, 1.95), radius=3.8, duration=0.34,
-                 rings=2, confetti=10, smoke=False)
+    _flash(pos, _ICE, 0.55, 0.85, 0.95, 0.22)
+    _dark_ring(victim_node.position, (0.14, 0.36, 0.88), 2.7, 0.26, peak_opacity=0.60)
     _seq(pos, (0, 'bsm_ice_punch', 1.0), (0, 'impact_hard2', 0.7),
          (0.03, 'ding_small_high', 0.4), (0.03, 'shatter', 0.3))
 
@@ -7485,12 +7018,11 @@ def _ice_burst(thrower: bs.Node | None, bomb: Bomb, blast: Blast) -> None:
             'light',
             owner=mini.node,
             attrs={
-                'color': (0.35, 1.48, 1.92) if i % 2 == 0 else (0.92, 0.48, 1.88),
-                'radius': 0.45,
-                'intensity': 0.95,
+                'color': _ICE,
+                'radius': 0.12,
+                'intensity': 0.38,
                 'height_attenuated': False,
-                'lights_volumes': True,
-                'volume_intensity_scale': 0.95,
+                'volume_intensity_scale': 0.3,
             },
         )
         mini.node.connectattr('position', glow, 'position')
