@@ -83,8 +83,9 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '3.5'
+BSM_VERSION = '3.6'
 AUDIO_VERSION = '3.2'
+MESH_VERSION = '1.0'
 
 # ------------------------------- Настройки --------------------------------
 
@@ -7968,6 +7969,7 @@ class BSMPlugin(babase.Plugin):
             return
         Spaz._bsm_patched = True  # type: ignore[attr-defined]
         _ensure_audio_files()
+        _ensure_mesh_files()
         # Old split copies first, so what we capture below is the engine.
         _retire_split_mods()
 
@@ -8027,102 +8029,619 @@ class BSMPlugin(babase.Plugin):
     def on_app_running(self) -> None:
         threading.Thread(target=_check_for_updates, daemon=True).start()
 
-_SKY_PLANE_Z = -5.5
-_SKY_RAMPAGE_CENTER = (0.35, 5.05, -4.10)
-_SKY_BRIDGIT_CENTER = (-0.22, 3.75, -1.53)
-_SKY_CENTER_SHIFT_X = 0.96  # Centers always_land_level around x = 0.0.
+_SKY_PLANE_Z = -5.52  # Exact Ballistica kHappyThoughtsZPlane.
+
+_EMBEDDED_MESHES: dict[str, str] = {
+    'bsm_megasky_island.cob': (
+        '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'
+        'OlTS'
+    ),
+    'bsm_megasky_obs.bob': (
+        'eNp9W3mcztUXPuerVKPs2ULZBmMJI8NI5pWmSJJUkrZJoyyhVERMUiEiS2ZkmUIpQtYRZUaTlJFi'
+        'rJWSomSvVPql37lz3/O9957X9YfzOfdxP8+5y/Oe+/DOJC0DQABIDgBSKNk1Nzulz7pFkXkDj+bu'
+        'fu3DKwFSh5bdVYTnMl73UYPH7VqeOyPrvUhi4oHcfunLqll4CuNTsgwueSJb1zepOxVgS8Gi3EbL'
+        '3inC+/U+Es84QG5uz4nvFvG832t/bcZlXR9P/scApSdqPLvK3Cg+sgXjin9Qmzej/ONa2rhd18cT'
+        '2RrZquqqfaWVzo7ua0kbxtU6ExPnRNe5pi3jsq6PB+CDF6PnlsL47tcMrs6Z+adkrWlr4U5dH8/6'
+        'Jrou7SuF9zUlc2QLxmmdKbzOzq+Pa8m4rOvjufba8NxS+F6mZB6JZ1zx8zl3fn1/bRu36/p41jfR'
+        '9y51y7jUIeOyrm8+wH8j1exYnbv46XrDJZ7C+Pl4Rswf1QMgVm8SVzw2Luv6eDADgHFbbxLX/C5u'
+        '1/XxjJg/Yj6vx9abxPU6DS7r+nioO2Xwebo6d3F9zg7u1PXxjOoRrsfRm8QVj43Luj4efeuxepO4'
+        '5ndxu66PZ1SPUA+ObiXOOmRc1vXNV337WL1z6Vzj3M/LL+4dvgtRPIVxfkfOxaP69p6+sXpjnPu5'
+        '4uF3QeGyro9H9e0TA2P1xjj3c82v3wXG7bo+HtW3VV2pN8a5n+t16neB92XX9fGovh09N6FzjXM/'
+        '1+es3wW+F7uuj0f17ei5OXpjnPu54uF3Ibovp66PR/Xt6Lk5emOc+7nm1+8C43ZdH4/q29Fzc3TL'
+        'uNQh47KuNV/4HN05Yn0RdxSA9PS3inDIWNVYzjf61y9A7OeFXwbNo3DmUbj0M8wv9WnPt/2JPd/W'
+        'm70e12+E6xf6CecLH2L26+owXI/jB6z1OPdrz7ffd3u+fV88P6d6JG9Y+VFF88t0GDsaIGlY92/V'
+        'eiaH+NSGBp+4YVreloJRRX1yS8KOUYzftD85xHd3NLjkGZ5f7PrZ8wDKL56WN3HDiCJ8T8LhcYxv'
+        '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'
+    ),
+    'bsm_megasky_obs.cob': (
+        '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'
+    ),
+    'bsm_megasky_rock.bob': (
+        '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'
+        'WUvWlnVkXVlP1pcNZEPZSDaW38gmsqlsJr+VzeV38nvZQra0ri1lK+tVa9nGurax3rWV7WR72UF2'
+        'lD/IH2Un+ZPsLLvIrvJn2U3+T3aXPWRP2Uv2ln1kX9lP9pe/yAFyoBwkB8shcqgcJofLEXKkHCVH'
+        'yzFyrBwnA2SgDJLj5a9ygpwog2WIDJVhcpKcLKfIqXKanC5nyJlylpwt58i5cp6cLxfIcLlQLpKL'
+        '5RK5VC6TETJSLpe/yRVypVwlV8s18ne5Vq6T6+UGGSU3yk1ys9wio+VW+Yf8U26Tf8ntcofcKXdJ'
+        'h3TK3XKPjJF75T65Xx6QB+UhGSvj5GF5RB6Vx+RxeUKelKfkafm3PCPPynj5jzwnz8sL8qK8JC/L'
+        'KzJBXpXX5HV5Q96Ut+RteUfelfes6z1533qVKB9Y1wfWu4fykXwsn8in8pl8Ll/Il/KVfC3fyLfy'
+        'nUySyVZRwpVQUillU14qnUqvMqiMKpPyVplVFpVVZVPZVQ6VU+VSuZWPyqPyqnwqvyqgCqpC6iNV'
+        'WBVRRVUxVVyVUB+rkqqU+kR9qkqrz1QZVVZ9rsqp8spXfaEqqIqqkvpS+amv1Neqsqqiqqpqqrqq'
+        'ofyVXdVUtVRtVUfVVfVUfdVANVSNVGP1jWqimqpm6lvVXH2nvlctVEvVSrVWbVRb1U61Vx1UR/WD'
+        '+lF1Uj+pzqqL6qp+Vt3U/1R31UP1VL1Ub9VH9VX9VH/1ixqgBqpBarAaooaqYWq4GqFGqlFqtBqj'
+        'xqpxKsC6BqhA61WQGm9dx1vvflUT1EQVrEJUqApTk9RkNUVNVdPUdDVDzVSz1Gw1R81V89R8tUCF'
+        'q4VqkVqslqilapmKUJFqufpNrVAr1Sq1Wq1Rv6u1ap1arzaoKLVRbVKb1RYVrbaqP9Sfapv6S21X'
+        'O9ROtUs5lFPtVntUjNqr9qn96oA6qA6pWBWnDqsj6qg6po6rE+qk9feUdT2t/lZn1FkVr/5R59R5'
+        'dUFdVJfUZXVFJair6pq6rm6om+qWuq3uqLvqnrqvEtUD9VA9Uo/VE/VUPVPP1Qv1Ur1Sr9Ub9Va9'
+        'U0kq2SpRuU3YpE3ZbDYvWzpbelsGW0ZbJpu3LbMtiy2rLZstuy2HLactly23zceWx5bXls+W31bA'
+        'VtBWyPaRrbD1t4h1LWorZituq9m0ZmtuVb8F//0341JqY2+n/nec8e8qnq341i6s/57N+vvW/23V'
+        'XT/WqP6y0NAaf89uUeP/xGWYKA=='
+    ),
+    'bsm_megasky_top.bob': (
+        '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'
+        '+pFl/raQoCZd2pM43eOVjCUt3iPrN3b529b2bdJdc83Sjq1hrGXEWrcupTbpQtrcjg2HPuTUh7Zj'
+        'Qx7Jepr0OvGw3+roW9WM1Rpm2C6ZL8t66zCPrGmd4jRJ8N+qG2rbnn1Y1gtyOxakdCiM1kKvWK7B'
+        '838t66MLkicNVt2NjYWu+WOfleu3ZidPYmyGdkyNMnNcZ1VCh9/A9fB1Qkd+ieuNDcmT7K/12kzl'
+        'eST+PA2HOhZkPMuJCaqRn1/iz6/+3iNrxaMlmnzlfSX+vidPvE60Pv5do1LmR+Lzc+JUk27UyyGx'
+        'rmp5Pt363EtNul6sTDuuRp5/ic//7btNuk1edt3ylfJ6SXy9Qp806VivdvEPauV1l/i6q57vSuic'
+        'lZGs3iOvu8TXvc+LkAFbptXr435S9N3G+4aS5JPQt6W+WOCT4vFS6NSHpGcu3CPf2rmeE7BF1rUL'
+        'TycvbSPyW5eslPOryiboT4eL5ylcOlN+np9zzyedyRPP71QPlZ9/QliVTjNfvO8HNQFWet9T7eN0'
+        'ARVifhgLsNL8xLBZ2gMmMZ+k03z+/up27K8mMf+k0/znPFsdHVEp1ot0Wq+tj+I050xifUmn9T3z'
+        'uDD6ikn0A+nUDyecd2OvmkT/kM7756BJ9BvpvN8OmkR/ks7786BJ9DPp1M9xHnrtMZPof9Kp/4/7'
+        '5cQ4TGK/kE775f1OSzT7TWJ/kU77y9Dhd80rk9iPpNN+/JvnkFiPSrF/Saf9e99Vpv3aJPY7zT/t'
+        '99IXdt2SCnE+0HrR+cDut4vvuVCcM7S+dM48OpKR/HKCOGeoH+icKdlSr7frFZ33zz2vbaneq31S'
+        'XJ5Cp34j/Vitu99svD9Jv1J7Ovkj+V7tweja1IapMPJkaqAazJO1ZV5AL7C2zJv5AH3AVIj5An2Z'
+        'H0Zq5g/0B1Mj1g7YDswLzvbA9mB+iHUAdmABGPmzjsCOYP6IdQJ2AmsHZ2dgZ7AAxLoAu7C3MOrI'
+        'ugK7gnVErBuwG1gnOLsDu4O9hVgPYA/WE6OurBewF1hXxHoDe4N1g7MPsA9YT8QCgYEsCKNeLBgY'
+        'DNYLsbeBb4P1hjMEGAIWhFgoMJSFYRTMwoHhYMGIRQAjwN6GMxIYCRaGWBQwimkwCmfRwGiwcMRi'
+        'gDFgEXDGAmPBNIhpgVoWh1E00wF1YNGI9QX2BYuBMx4YDxaHWD9gP5aAkY71B/YH0yGWCEwE6wtn'
+        'EjAJLAGxZGAyS8GoP9MD9WD9EUsFpoIlwpkGTANLQWwAcAAbiJGepQPTwfSIDQIOAkuF0wA0gA1E'
+        'TAJKbDBG6SwDmAGWjlgmMBNsEJxDgEPABiM2FDiUZWGUwYYBh4FlIJYNzAbLhHM4cDhYFmI5wBw2'
+        'AqNhbCRwJNgwxN4BvgOWDeco4CiwEYjlAnPZaIxGsjxgHthIxMYAx4C9A+dY4Fiw0YjlA/PZOIzy'
+        'WAGwACwPsfHA8WBj4CwEFoKNQ2wCcAKbiFEBKwIWgRUgNgk4CWw8nMXAYrCJiE0GTmZTMCpiU4FT'
+        'wYoQmwacBjYJzhJgCdgUxKYDp7MZGE1lpcBSsKmIzQTOBJsG5yzgLLAZiL0LfJe9h1Epmw2cDVaK'
+        'WBmwDGwmnHOAc8DeQ2wucC6bh9FsZgQawWYjNh84H6wMzgXABWAMex3HE37lGPmxRcBFYH7YoxXA'
+        'CrAA7D8T0AT2FvZWJbASrCf2jRloBgvCnngf+D5YGPp9MXAxmAa9vAS4BCwOfboUuBQsAT34AfAD'
+        'sBT0lwVoARuI3qkCVoENRl8sAy4Dy8Kafwj8EGwE1vMj4Edgo7FWy4HLwcZhHT4Gfgw2EXO8ArgC'
+        'bArmrxpYDTYDc1MDrAF7D3O0ErgSbB7m6BPgJ2BzMUergKvAjJijWmAt2HzM2GrgarAFmMNPgZ+C'
+        'zcH8fwb8DGwW1m4NcA1YCdZ9LXAtWDF65nPg52CF6Lc6YB3YWPTqOuA6sFHo83pgPdhw7JEvgF+A'
+        'DcH+Wg9cD2bA3twA3ACWhn29EbgRLAlnwibgJrB4nCdfAr8Ei8VZtBm4GSwS59gW4BawEJyBW4Fb'
+        'wfrg/NwG3AbWHWfvduB2sM44t3cAd4C1x5m/E7gTzAffi13AXWDe+G7sBu4Ga4vvyR7gHjBPfGf2'
+        'AveC0X8XlwPLwQaPGjyeeG/Gv33KHZLuRfTvFPrOehpbJfpmBeDnNDgHrK5sl/6iT+Wgo3OPpv8X'
+        '+Ol2+g=='
+    ),
+}
 
 
-def _sky_pivot_pos(
-    center: tuple[float, float, float],
-    target: tuple[float, float, float],
-    rot_z_deg: float,
-) -> tuple[float, float, float]:
-    """Ballistica terrain_node.cc exact pivot compensation for Z rotation.
+def _write_meshes_to(mesh_dir: str) -> bool:
+    """Write embedded .bob/.cob meshes atomically into mesh_dir."""
+    if not _EMBEDDED_MESHES:
+        return False
+    try:
+        os.makedirs(mesh_dir, exist_ok=True)
+    except OSError:
+        return False
+    stamp_path = os.path.join(mesh_dir, '.bsm_mesh_ver')
+    stamp_ok = False
+    try:
+        if os.path.isfile(stamp_path):
+            with open(stamp_path, 'r', encoding='utf-8') as sf:
+                stamp_ok = sf.read().strip() == MESH_VERSION
+    except OSError:
+        stamp_ok = False
 
-    Matrix44fRotate * Matrix44fTranslate rotates local vertices around the
-    origin first (CCW in XY for +deg) and translates second.
-    """
-    rad = math.radians(rot_z_deg)
-    ca, sa = math.cos(rad), math.sin(rad)
-    rx = center[0] * ca - center[1] * sa
-    ry = center[0] * sa + center[1] * ca
-    return (target[0] - rx, target[1] - ry, target[2] - center[2])
+    all_ok = True
+    wrote_any = False
+    for fname, blob in _EMBEDDED_MESHES.items():
+        path = os.path.join(mesh_dir, fname)
+        tmp_path = f'{path}.tmp'
+        try:
+            if stamp_ok and os.path.isfile(path) and os.path.getsize(path) >= 16:
+                continue
+            raw = zlib.decompress(base64.b64decode(blob))
+            if os.path.isfile(path) and os.path.getsize(path) == len(raw):
+                with open(path, 'rb') as existing:
+                    if existing.read() == raw:
+                        continue
+            with open(tmp_path, 'wb') as out:
+                out.write(raw)
+            os.replace(tmp_path, path)
+            wrote_any = True
+        except OSError:
+            try:
+                if os.path.isfile(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return False
+        except Exception:
+            all_ok = False
+            try:
+                if os.path.isfile(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+    if all_ok and (not stamp_ok or wrote_any):
+        try:
+            stamp_tmp = f'{stamp_path}.tmp'
+            with open(stamp_tmp, 'w', encoding='utf-8') as sf:
+                sf.write(MESH_VERSION)
+            os.replace(stamp_tmp, stamp_path)
+        except OSError:
+            pass
+    return all_ok
 
 
-def _sky_cooldown_ready(
-    entries: list[tuple[bs.Node, float]], node: bs.Node, now: float
-) -> bool:
-    """Prune expired/dead entries and return True if node is off cooldown."""
-    alive: list[tuple[bs.Node, float]] = []
-    blocked = False
-    for n, until in entries:
-        if n and now < until:
-            alive.append((n, until))
-            if n == node:
-                blocked = True
-    entries[:] = alive
-    return not blocked
-
-
-def _sky_is_buoy(engine: dict[str, Any], node: bs.Node) -> bool:
-    for buoy, _anchor in engine.get('buoys', ()):
-        if buoy and buoy == node:
-            return True
-    return False
+def _ensure_mesh_files() -> None:
+    """Extract custom Mega Sky .bob/.cob meshes to user/meshes (1.8.10+) and
+    data_directory/ba_data/meshes (1.8.5 if writable)."""
+    user_dir = getattr(babase.app.env, 'python_directory_user', None)
+    if user_dir:
+        _write_meshes_to(os.path.join(user_dir, 'meshes'))
+    data_dir = getattr(babase.app.env, 'data_directory', None)
+    if data_dir:
+        _write_meshes_to(os.path.join(data_dir, 'ba_data', 'meshes'))
 
 
 class _MegaSkyDefs:
-    """Camera-safe ~3x Happy Thoughts arena bounds and spawns (z = -5.5).
+    """Bounds and exact-height spawns for seamless 3x BSM Mega Sky (z=-5.52).
 
-    GameCamera hard-clamps pan to [-9, 9] and FOV to 120 deg; 72x30 m gives
-    2160 m^2 (3.00x Happy Thoughts' 721 m^2) with max fov_x = 105 deg so
-    every wing, platform, and portal stays sharp and visible.
+    GameCamera hard-clamps pan to [-9, +9] and FOV to 120 deg; 68x32 m gives
+    2176 m^2 (3.02x Happy Thoughts' 721 m^2) with max fov_x = 102 deg.
     """
 
     points: dict[str, tuple[float, ...]] = {
-        'ffa_spawn1': (-27.5, 10.6, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
-        'ffa_spawn2': (27.5, 10.6, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
-        'ffa_spawn3': (-7.5, 9.2, _SKY_PLANE_Z, 1.2, 1.0, 0.1),
-        'ffa_spawn4': (7.5, 9.2, _SKY_PLANE_Z, 1.2, 1.0, 0.1),
-        'ffa_spawn5': (0.0, 24.8, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
-        'ffa_spawn6': (0.0, 6.8, _SKY_PLANE_Z, 1.4, 1.0, 0.1),
-        'spawn1': (-25.5, 10.6, _SKY_PLANE_Z, 1.3, 1.0, 0.1),
-        'spawn2': (25.5, 10.6, _SKY_PLANE_Z, 1.3, 1.0, 0.1),
-        'flag1': (-26.0, 10.1, _SKY_PLANE_Z),
-        'flag2': (26.0, 10.1, _SKY_PLANE_Z),
-        'flag3': (0.0, 6.2, _SKY_PLANE_Z),
-        'flag4': (0.0, 24.3, _SKY_PLANE_Z),
-        'flag_default': (0.0, 6.2, _SKY_PLANE_Z),
-        'spawn_by_flag1': (-25.5, 10.6, _SKY_PLANE_Z, 1.3, 0.8, 0.1),
-        'spawn_by_flag2': (25.5, 10.6, _SKY_PLANE_Z, 1.3, 0.8, 0.1),
-        'spawn_by_flag3': (-1.4, 6.6, _SKY_PLANE_Z, 1.0, 0.7, 0.1),
-        'spawn_by_flag4': (0.5, 24.6, _SKY_PLANE_Z, 0.8, 0.7, 0.1),
-        'powerup_spawn1': (-22.5, 11.2, _SKY_PLANE_Z),
-        'powerup_spawn2': (22.5, 11.2, _SKY_PLANE_Z),
-        'powerup_spawn3': (-11.0, 11.0, _SKY_PLANE_Z),
-        'powerup_spawn4': (11.0, 11.0, _SKY_PLANE_Z),
-        'powerup_spawn5': (0.0, 11.4, _SKY_PLANE_Z),
-        'powerup_spawn6': (0.0, 25.0, _SKY_PLANE_Z),
+        'ffa_spawn1': (-27.2, 9.6, _SKY_PLANE_Z, 1.4, 0.8, 0.1),
+        'ffa_spawn2': (27.2, 9.6, _SKY_PLANE_Z, 1.4, 0.8, 0.1),
+        'ffa_spawn3': (-7.2, 7.3, _SKY_PLANE_Z, 1.2, 0.8, 0.1),
+        'ffa_spawn4': (7.2, 7.3, _SKY_PLANE_Z, 1.2, 0.8, 0.1),
+        'ffa_spawn5': (0.0, 23.0, _SKY_PLANE_Z, 1.4, 0.8, 0.1),
+        'ffa_spawn6': (0.0, 7.3, _SKY_PLANE_Z, 1.4, 0.8, 0.1),
+        'spawn1': (-27.2, 9.6, _SKY_PLANE_Z, 1.4, 0.8, 0.1),
+        'spawn2': (27.2, 9.6, _SKY_PLANE_Z, 1.4, 0.8, 0.1),
+        'flag1': (-27.5, 9.3, _SKY_PLANE_Z),
+        'flag2': (27.5, 9.3, _SKY_PLANE_Z),
+        'flag3': (0.0, 7.0, _SKY_PLANE_Z),
+        'flag4': (0.0, 22.7, _SKY_PLANE_Z),
+        'flag_default': (0.0, 7.0, _SKY_PLANE_Z),
+        'spawn_by_flag1': (-26.8, 9.6, _SKY_PLANE_Z, 1.2, 0.8, 0.1),
+        'spawn_by_flag2': (26.8, 9.6, _SKY_PLANE_Z, 1.2, 0.8, 0.1),
+        'spawn_by_flag3': (-1.6, 7.3, _SKY_PLANE_Z, 1.0, 0.7, 0.1),
+        'spawn_by_flag4': (0.5, 23.0, _SKY_PLANE_Z, 0.8, 0.7, 0.1),
+        'powerup_spawn1': (-20.5, 10.6, _SKY_PLANE_Z),
+        'powerup_spawn2': (20.5, 10.6, _SKY_PLANE_Z),
+        'powerup_spawn3': (-15.2, 17.8, _SKY_PLANE_Z),
+        'powerup_spawn4': (15.2, 17.8, _SKY_PLANE_Z),
+        'powerup_spawn5': (0.0, 9.5, _SKY_PLANE_Z),
+        'powerup_spawn6': (0.0, 23.4, _SKY_PLANE_Z),
     }
     boxes: dict[str, tuple[float, ...]] = {
         'area_of_interest_bounds': (
-            0.0, 16.0, -5.4, 0.0, 0.0, 0.0, 72.0, 30.0, 2.0
+            0.0, 15.0, _SKY_PLANE_Z, 0.0, 0.0, 0.0, 68.0, 32.0, 2.0
         ),
         'map_bounds': (
-            0.0, 16.0, -5.7, 0.0, 0.0, 0.0, 92.0, 48.0, 18.0
+            0.0, 15.0, _SKY_PLANE_Z, 0.0, 0.0, 0.0, 88.0, 48.0, 16.0
         ),
     }
 
 
-class _BsmMegaSky(bs.Map):
-    """Rewritten ~3x flying archipelago powered by _BsmSkyEngine.
+class _MegaSkyFallbackDefs:
+    """Clean native Happy Thoughts bounds when custom .bob/.cob aren't loaded."""
 
-    Features pivot-compensated platforms, paired top+bottom sky geometry,
-    camera-safe 72x30 m bounds, twin warp gates, thermal updraft columns,
-    a central boost ring, tethered sky bumper buoys, and solid obstacles
-    that small homing bombs pass cleanly through.
-    """
+    points: dict[str, tuple[float, ...]] = {
+        'ffa_spawn1': (-9.3, 8.2, _SKY_PLANE_Z, 1.5, 1.2, 0.1),
+        'ffa_spawn2': (7.5, 8.2, _SKY_PLANE_Z, 1.5, 1.2, 0.1),
+        'ffa_spawn3': (9.6, 11.3, _SKY_PLANE_Z, 1.3, 1.2, 0.1),
+        'ffa_spawn4': (-11.5, 11.0, _SKY_PLANE_Z, 1.3, 1.2, 0.1),
+        'ffa_spawn5': (-1.9, 9.5, _SKY_PLANE_Z, 1.3, 1.2, 0.1),
+        'ffa_spawn6': (-0.5, 5.4, _SKY_PLANE_Z, 1.6, 1.2, 0.1),
+        'spawn1': (-9.3, 8.2, _SKY_PLANE_Z, 1.5, 1.2, 0.1),
+        'spawn2': (7.5, 8.2, _SKY_PLANE_Z, 1.5, 1.2, 0.1),
+        'flag1': (-11.75, 8.2, _SKY_PLANE_Z),
+        'flag2': (9.84, 8.2, _SKY_PLANE_Z),
+        'flag3': (-0.22, 5.2, _SKY_PLANE_Z),
+        'flag4': (-0.05, 12.8, _SKY_PLANE_Z),
+        'flag_default': (-0.05, 12.8, _SKY_PLANE_Z),
+        'spawn_by_flag1': (-9.3, 8.2, _SKY_PLANE_Z, 1.5, 1.2, 0.1),
+        'spawn_by_flag2': (7.5, 8.2, _SKY_PLANE_Z, 1.5, 1.2, 0.1),
+        'spawn_by_flag3': (-1.45, 5.2, _SKY_PLANE_Z, 0.9, 0.7, 0.1),
+        'spawn_by_flag4': (0.5, 12.8, _SKY_PLANE_Z, 0.5, 0.5, 0.1),
+        'powerup_spawn1': (1.16, 7.0, _SKY_PLANE_Z),
+        'powerup_spawn2': (-1.9, 10.6, _SKY_PLANE_Z),
+        'powerup_spawn3': (10.56, 12.3, _SKY_PLANE_Z),
+        'powerup_spawn4': (-12.33, 12.3, _SKY_PLANE_Z),
+    }
+    boxes: dict[str, tuple[float, ...]] = {
+        'area_of_interest_bounds': (
+            -1.05, 12.68, _SKY_PLANE_Z, 0.0, 0.0, 0.0, 34.5, 21.0, 1.0
+        ),
+        'map_bounds': (
+            -0.87, 9.21, _SKY_PLANE_Z, 0.0, 0.0, 0.0, 38.0, 28.0, 10.0
+        ),
+    }
+
+
+def _megasky_custom_available() -> bool:
+    """Probe whether our custom .bob/.cob meshes resolve in this runtime."""
+    try:
+        bs.getmesh('bsm_megasky_top')
+        bs.getmesh('bsm_megasky_rock')
+        bs.getcollisionmesh('bsm_megasky_island')
+        bs.getmesh('bsm_megasky_obs')
+        bs.getcollisionmesh('bsm_megasky_obs')
+        return True
+    except Exception:
+        return False
+
+
+class _BsmMegaSky(bs.Map):
+    """Seamless custom 3x flying sky island (.bob/.cob) with beveled floating
+    obstacles that small homing bombs fly straight through, plus invisible
+    AOI anchors so the camera always frames the whole arena."""
 
     defs = _MegaSkyDefs
     name = 'BSM Меганебо'
@@ -8139,38 +8658,47 @@ class _BsmMegaSky(bs.Map):
 
     @classmethod
     def on_preload(cls) -> Any:
-        return {
-            'mesh': _classicmapassets.meshes.always_land_level.get(),
-            'bottom_mesh': (
-                _classicmapassets.meshes.always_land_level_bottom.get()
-            ),
+        _ensure_mesh_files()
+        data: dict[str, Any] = {
             'bgmesh': _classicmapassets.meshes.always_land_bg.get(),
-            'collision_mesh': (
-                _classicmapassets.meshes.always_land_level_collide.get()
-            ),
-            'tex': _classicmapassets.textures.always_land_level_color.get(),
             'bgtex': _classicmapassets.textures.always_land_bgcolor.get(),
             'vr_fill_mound_mesh': (
                 _classicmapassets.meshes.always_land_vrfill_mound.get()
             ),
             'vr_fill_mound_tex': _classicmapassets.textures.vr_fill_mound.get(),
-            'wing_mesh': _classicmapassets.meshes.rampage_level.get(),
-            'wing_bottom': _classicmapassets.meshes.rampage_level_bottom.get(),
-            'wing_collide': (
-                _classicmapassets.meshes.rampage_level_collide.get()
-            ),
-            'wing_tex': _classicmapassets.textures.rampage_level_color.get(),
-            'crown_mesh': _classicmapassets.meshes.bridgit_level_top.get(),
-            'crown_bottom': (
-                _classicmapassets.meshes.bridgit_level_bottom.get()
-            ),
-            'crown_collide': (
-                _classicmapassets.meshes.bridgit_level_collide.get()
-            ),
-            'crown_tex': _classicmapassets.textures.bridgit_level_color.get(),
-            'buoy_mesh': _classicassets.meshes.powerup_simple.get(),
-            'buoy_tex': _classicmapassets.textures.lake_frigid.get(),
+            'custom_ok': False,
         }
+        try:
+            data['custom_top'] = bs.getmesh('bsm_megasky_top')
+            data['custom_rock'] = bs.getmesh('bsm_megasky_rock')
+            data['custom_island_col'] = bs.getcollisionmesh(
+                'bsm_megasky_island'
+            )
+            data['custom_obs'] = bs.getmesh('bsm_megasky_obs')
+            data['custom_obs_col'] = bs.getcollisionmesh('bsm_megasky_obs')
+            data['custom_ok'] = True
+            cls.defs = _MegaSkyDefs
+        except Exception:
+            logging.warning(
+                'BSM: custom Mega Sky meshes unavailable (rebuild BSM.apk '
+                'or use BombSquad 1.8.10+); falling back to native island.'
+            )
+            data['fb_mesh'] = _classicmapassets.meshes.always_land_level.get()
+            data['fb_bottom'] = (
+                _classicmapassets.meshes.always_land_level_bottom.get()
+            )
+            data['fb_col'] = (
+                _classicmapassets.meshes.always_land_level_collide.get()
+            )
+            data['fb_tex'] = (
+                _classicmapassets.textures.always_land_level_color.get()
+            )
+            data['fb_cube_mesh'] = _classicassets.meshes.powerup_simple.get()
+            data['fb_cube_tex'] = (
+                _classicmapassets.textures.lake_frigid.get()
+            )
+            cls.defs = _MegaSkyFallbackDefs
+        return data
 
     @classmethod
     def get_music_type(cls) -> bs.MusicType:
@@ -8178,335 +8706,17 @@ class _BsmMegaSky(bs.Map):
 
     def is_point_near_edge(self, point: bs.Vec3, running: bool = False) -> bool:
         """2D XY flying arena edge check (base Map checks XZ)."""
-        return (
-            abs(point.x) > 35.0
-            or point.y < 3.6
-            or point.y > 30.5
-        )
-
-    def _place_slab(
-        self,
-        kind: str,
-        target: tuple[float, float, float],
-        rot_z: float,
-        materials: list[bs.Material],
-        color: tuple[float, float, float],
-    ) -> bs.Node:
-        """Place a pivot-compensated top+bottom terrain slab on z = -5.5."""
-        if kind == 'crown':
-            center = _SKY_BRIDGIT_CENTER
-            mesh_k, bot_k, col_k, tex_k = (
-                'crown_mesh', 'crown_bottom', 'crown_collide', 'crown_tex'
-            )
-        else:
-            center = _SKY_RAMPAGE_CENTER
-            mesh_k, bot_k, col_k, tex_k = (
-                'wing_mesh', 'wing_bottom', 'wing_collide', 'wing_tex'
-            )
-        pos = _sky_pivot_pos(center, target, rot_z)
-        rot = (0.0, 0.0, rot_z)
-        top = bs.newnode(
-            'terrain',
-            attrs={
-                'position': pos,
-                'rotate': rot,
-                'mesh': self.preloaddata[mesh_k],
-                'collision_mesh': self.preloaddata[col_k],
-                'color_texture': self.preloaddata[tex_k],
-                'color': color,
-                'materials': materials,
-            },
-        )
-        bs.newnode(
-            'terrain',
-            attrs={
-                'position': pos,
-                'rotate': rot,
-                'mesh': self.preloaddata[bot_k],
-                'lighting': False,
-                'color_texture': self.preloaddata[tex_k],
-                'color': color,
-            },
-        )
-        return top
-
-    def _make_portal_fx(
-        self,
-        pos: tuple[float, float, float],
-        color: tuple[float, float, float],
-    ) -> tuple[bs.Node, bs.Node]:
-        outer = bs.newnode(
-            'locator',
-            attrs={
-                'shape': 'circleOutline',
-                'position': pos,
-                'color': color,
-                'opacity': 0.78,
-                'size': [2.6],
-                'draw_beauty': True,
-                'drawShadow': False,
-                'additive': True,
-            },
-        )
-        inner = bs.newnode(
-            'locator',
-            attrs={
-                'shape': 'circle',
-                'position': pos,
-                'color': color,
-                'opacity': 0.24,
-                'size': [1.85],
-                'draw_beauty': True,
-                'drawShadow': False,
-                'additive': True,
-            },
-        )
-        bs.newnode(
-            'light',
-            attrs={
-                'position': pos,
-                'color': color,
-                'radius': 0.45,
-                'intensity': 0.34,
-                'height_attenuated': False,
-                'volume_intensity_scale': 0.2,
-            },
-        )
-        return outer, inner
-
-    def _handle_portal(
-        self,
-        dest: tuple[float, float, float],
-        src_col: tuple[float, float, float],
-        dst_col: tuple[float, float, float],
-        push_x: float,
-    ) -> None:
-        activity = bs.getactivity(doraise=False)
-        if activity is None:
-            return
-        engine = activity.customdata.get('bsm_sky_engine')
-        if engine is None:
-            return
-        try:
-            node = bs.getcollision().opposingnode
-        except bs.NotFoundError:
-            return
-        if not node or _sky_is_buoy(engine, node):
-            return
-        ntype = node.getnodetype()
-        if ntype not in ('spaz', 'bomb'):
-            return
-        now = bs.time()
-        if not _sky_cooldown_ready(engine['portal_cd'], node, now):
-            return
-        engine['portal_cd'].append((node, now + 1.15))
-        src_pos = node.position
-        exit_pos = (dest[0] + push_x * 1.1, dest[1], _SKY_PLANE_Z)
-        if ntype == 'spaz':
-            spaz = node.getdelegate(Spaz)
-            if spaz is None or not spaz.is_alive():
-                return
-            yaw = 90.0 if push_x > 0 else -90.0
-            spaz.handlemessage(bs.StandMessage(exit_pos, yaw))
-            try:
-                node.handlemessage(
-                    'impulse', exit_pos[0], exit_pos[1], exit_pos[2],
-                    push_x * 5.0, 2.0, 0.0, 140.0, 0.0, 0, 0,
-                    push_x, 0.25, 0.0,
-                )
-            except Exception:
-                pass
-        else:
-            vel = tuple(getattr(node, 'velocity', (0.0, 0.0, 0.0)))
-            speed = math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
-            out_speed = min(34.0, max(10.0, speed * 1.12))
-            dir_y = vel[1] / max(speed, 1.0)
-            out_dir, _ = _norm((push_x, dir_y * 0.65, 0.0))
-            node.position = exit_pos
-            node.velocity = tuple(c * out_speed for c in out_dir)
-            bomb = node.getdelegate(Bomb)
-            if bomb is not None:
-                homing = getattr(bomb, '_bst_homing', None)
-                if homing is not None:
-                    homing['last'] = exit_pos
-                shell_st = getattr(bomb, '_bst_shell_state', None)
-                if shell_st is not None:
-                    shell_st['last'] = exit_pos
-                    shell_st['heading'] = out_dir
-                    shell_st['speed'] = max(
-                        float(shell_st.get('speed', SHOT_SPEED)), out_speed
-                    )
-        _ring(src_pos, src_col, 2.2, 0.22)
-        _ring(exit_pos, dst_col, 2.6, 0.28)
-        _flash(exit_pos, dst_col, 0.48, 0.72, 0.9, 0.16)
-        _snd('bsm_implosion_pull', 0.45, src_pos)
-        _snd('activate_beep', 0.5, exit_pos)
-
-    def _handle_updraft_overlap(self, entered: bool) -> None:
-        activity = bs.getactivity(doraise=False)
-        if activity is None:
-            return
-        engine = activity.customdata.get('bsm_sky_engine')
-        if engine is None:
-            return
-        try:
-            node = bs.getcollision().opposingnode
-        except bs.NotFoundError:
-            return
-        if not node or _sky_is_buoy(engine, node):
-            return
-        if node.getnodetype() not in ('spaz', 'bomb'):
-            return
-        ulist = engine['updraft_nodes']
-        if entered:
-            if not any(n == node for n in ulist):
-                ulist.append(node)
-        else:
-            engine['updraft_nodes'] = [n for n in ulist if n and n != node]
-
-    def _handle_boost_ring(self) -> None:
-        activity = bs.getactivity(doraise=False)
-        if activity is None:
-            return
-        engine = activity.customdata.get('bsm_sky_engine')
-        if engine is None:
-            return
-        try:
-            node = bs.getcollision().opposingnode
-        except bs.NotFoundError:
-            return
-        if not node or _sky_is_buoy(engine, node):
-            return
-        ntype = node.getnodetype()
-        if ntype not in ('spaz', 'bomb'):
-            return
-        now = bs.time()
-        if not _sky_cooldown_ready(engine['boost_cd'], node, now):
-            return
-        engine['boost_cd'].append((node, now + 1.2))
-        pos = node.position
-        vel = tuple(getattr(node, 'velocity', (0.0, 0.0, 0.0)))
-        heading, spd = _norm((vel[0], vel[1], 0.0))
-        if spd < 0.8:
-            heading = (0.0, 1.0, 0.0)
-        if ntype == 'spaz':
-            try:
-                node.handlemessage(
-                    'impulse', pos[0], pos[1], pos[2],
-                    heading[0] * 14.0, heading[1] * 14.0, 0.0,
-                    260.0, 0.0, 0, 0,
-                    heading[0], heading[1], 0.0,
-                )
-            except Exception:
-                pass
-        else:
-            new_spd = min(28.0, max(14.0, spd * 1.55))
-            node.velocity = (heading[0] * new_spd, heading[1] * new_spd, 0.0)
-            bomb = node.getdelegate(Bomb)
-            if bomb is not None:
-                shell_st = getattr(bomb, '_bst_shell_state', None)
-                if shell_st is not None:
-                    shell_st['speed'] = max(
-                        float(shell_st.get('speed', SHOT_SPEED)), new_spd
-                    )
-        _ring(pos, (0.45, 0.98, 1.15), 2.8, 0.24)
-        _flash(pos, (0.55, 0.95, 1.15), 0.42, 0.6, 0.82, 0.14)
-        _snd('swip2', 0.55, pos)
-
-    def _sky_tick(self) -> None:
-        if not self.node:
-            self._sky_timer = None
-            return
-        activity = bs.getactivity(doraise=False)
-        if activity is None:
-            return
-        engine = activity.customdata.get('bsm_sky_engine')
-        if engine is None:
-            return
-        tnow = bs.time()
-        engine['tick'] += 1
-        tick = engine['tick']
-
-        # 1. Buoyant thermal updraft push (capped vertical speed).
-        kept: list[bs.Node] = []
-        for node in engine['updraft_nodes']:
-            if not node:
-                continue
-            kept.append(node)
-            vel = getattr(node, 'velocity', (0.0, 0.0, 0.0))
-            if vel[1] >= 9.0:
-                continue
-            pos = node.position
-            mag = 58.0 if node.getnodetype() == 'spaz' else 24.0
-            try:
-                node.handlemessage(
-                    'impulse', pos[0], pos[1], pos[2],
-                    0.0, 2.5, 0.0, mag, 0.0, 0, 0, 0.0, 1.0, 0.0,
-                )
-            except Exception:
-                pass
-        engine['updraft_nodes'] = kept
-
-        # 2. Gentle spring tether for interactive floating sky buoys.
-        for buoy, anchor in engine['buoys']:
-            if not buoy:
-                continue
-            bp = buoy.position
-            dx, dy, dz = anchor[0] - bp[0], anchor[1] - bp[1], anchor[2] - bp[2]
-            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist > 0.08:
-                force = min(48.0, dist * 16.0)
-                nx, ny, nz = dx / dist, dy / dist, dz / dist
-                try:
-                    buoy.handlemessage(
-                        'impulse', bp[0], bp[1], bp[2],
-                        0.0, 0.0, 0.0, force, 0.0, 0, 0, nx, ny, nz,
-                    )
-                except Exception:
-                    pass
-
-        # 3. Restrained animated FX for portals, boost ring, and thermals.
-        pulse = 0.5 + 0.5 * math.sin(tnow * 3.8)
-        for outer, inner in engine['portal_fx']:
-            if outer:
-                outer.size = [2.45 + 0.25 * pulse]
-            if inner:
-                inner.opacity = 0.16 + 0.16 * pulse
-        b_out, b_in = engine['boost_fx']
-        if b_out:
-            b_out.size = [2.75 + 0.28 * (0.5 + 0.5 * math.sin(tnow * 5.0))]
-        if b_in:
-            b_in.opacity = 0.10 + 0.12 * pulse
-        for col_markers, bx in engine['thermal_fx']:
-            for idx, mk in enumerate(col_markers):
-                if mk:
-                    phase = (tnow * 0.55 + idx / float(len(col_markers))) % 1.0
-                    mk.position = (bx, 4.8 + phase * 12.2, _SKY_PLANE_Z)
-                    mk.opacity = 0.42 * math.sin(phase * math.pi)
-        if tick % 7 == 0:
-            for _, bx in engine['thermal_fx']:
-                try:
-                    bs.emitfx(
-                        position=(bx + random.uniform(-1.3, 1.3),
-                                  5.2 + random.uniform(0.0, 3.0),
-                                  _SKY_PLANE_Z),
-                        velocity=(0.0, 5.2, 0.0),
-                        count=1,
-                        scale=0.55,
-                        spread=0.2,
-                        emit_type='tendrils',
-                        tendril_type='thin_smoke',
-                    )
-                except Exception:
-                    pass
+        if self.preloaddata.get('custom_ok'):
+            return abs(point.x) > 32.0 or point.y < 3.0 or point.y > 29.0
+        return abs(point.x + 1.0) > 16.0 or point.y < 3.0 or point.y > 22.0
 
     def __init__(self) -> None:
         super().__init__(vr_overlay_offset=(0, -3.7, 2.5))
         shared = SharedObjects.get()
         activity = bs.getactivity()
 
-        # Bidirectional zero-collision pair: floating sky obstacles stay solid
-        # to fighters and ordinary bombs while small homing bombs fly through.
+        # Bidirectional zero-collision pair: obstacles stay solid to fighters
+        # and ordinary bombs while small homing bombs fly straight through.
         obs_mat = bs.Material()
         pass_mat = bs.Material()
         obs_mat.add_actions(
@@ -8523,53 +8733,118 @@ class _BsmMegaSky(bs.Map):
                 ('modify_part_collision', 'physical', False),
             ),
         )
+        # Ghost material for invisible camera AOI anchors (never touches anything).
+        ghost_mat = bs.Material()
+        ghost_mat.add_actions(
+            actions=(
+                ('modify_part_collision', 'collide', False),
+                ('modify_part_collision', 'physical', False),
+            ),
+        )
         activity.customdata['bsm_fly_obs_mat'] = obs_mat
         activity.customdata['bsm_fly_pass_mat'] = pass_mat
+        activity.customdata['bsm_sky_ghost_mat'] = ghost_mat
 
-        # Core center island: single seamless always_land shifted to x = 0.
-        self.node = bs.newnode(
-            'terrain',
-            delegate=self,
-            attrs={
-                'position': (_SKY_CENTER_SHIFT_X, 0.0, 0.0),
-                'collision_mesh': self.preloaddata['collision_mesh'],
-                'mesh': self.preloaddata['mesh'],
-                'color_texture': self.preloaddata['tex'],
-                'materials': [shared.footing_material],
-            },
-        )
-        bs.newnode(
-            'terrain',
-            attrs={
-                'position': (_SKY_CENTER_SHIFT_X, 0.0, 0.0),
-                'mesh': self.preloaddata['bottom_mesh'],
-                'lighting': False,
-                'color_texture': self.preloaddata['tex'],
-            },
-        )
-
-        # Left & right flat sky wing decks (solid ground, clean air shafts).
-        wing_col = (0.94, 0.98, 1.04)
-        for wx in (-26.0, 26.0):
-            self._place_slab(
-                'wing', (wx, 8.8, _SKY_PLANE_Z), 0.0,
-                [shared.footing_material], wing_col,
+        if self.preloaddata.get('custom_ok'):
+            # Seamless meadow top (no atlas texture -> solid white * color,
+            # smooth normal shading, zero UV glitches).
+            self.node = bs.newnode(
+                'terrain',
+                delegate=self,
+                attrs={
+                    'mesh': self.preloaddata['custom_top'],
+                    'collision_mesh': self.preloaddata['custom_island_col'],
+                    'color': (0.40, 0.78, 0.37),
+                    'materials': [shared.footing_material],
+                },
             )
+            # Watertight sculpted rock hull beneath the exact shared lip ring.
+            bs.newnode(
+                'terrain',
+                attrs={
+                    'mesh': self.preloaddata['custom_rock'],
+                    'color': (0.64, 0.49, 0.36),
+                },
+            )
+            # 5 beveled floating sky monoliths & high crown (solid to players
+            # & ordinary bombs, pass-through to small homing bombs).
+            bs.newnode(
+                'terrain',
+                attrs={
+                    'mesh': self.preloaddata['custom_obs'],
+                    'collision_mesh': self.preloaddata['custom_obs_col'],
+                    'color': (0.52, 0.78, 0.96),
+                    'reflection': 'soft',
+                    'reflection_scale': (0.18, 0.24, 0.30),
+                    'materials': [shared.footing_material, obs_mat],
+                },
+            )
+            aoi_anchors = (
+                (-24.5, 14.0, _SKY_PLANE_Z),
+                (24.5, 14.0, _SKY_PLANE_Z),
+            )
+            shadow_range = (-2.0, 6.0, 21.0, 28.0)
+        else:
+            # Clean fallback: one untouched native island, no seams or fences.
+            self.node = bs.newnode(
+                'terrain',
+                delegate=self,
+                attrs={
+                    'mesh': self.preloaddata['fb_mesh'],
+                    'collision_mesh': self.preloaddata['fb_col'],
+                    'color_texture': self.preloaddata['fb_tex'],
+                    'materials': [shared.footing_material],
+                },
+            )
+            bs.newnode(
+                'terrain',
+                attrs={
+                    'mesh': self.preloaddata['fb_bottom'],
+                    'lighting': False,
+                    'color_texture': self.preloaddata['fb_tex'],
+                },
+            )
+            for opos in ((-7.0, 12.2, _SKY_PLANE_Z), (5.5, 12.2, _SKY_PLANE_Z)):
+                bs.newnode(
+                    'prop',
+                    attrs={
+                        'body_scale': 1.9,
+                        'body': 'box',
+                        'position': opos,
+                        'mesh': self.preloaddata['fb_cube_mesh'],
+                        'light_mesh': self.preloaddata['fb_cube_mesh'],
+                        'mesh_scale': 1.85,
+                        'shadow_size': 0.5,
+                        'color_texture': self.preloaddata['fb_cube_tex'],
+                        'reflection': 'soft',
+                        'reflection_scale': (0.4, 0.7, 0.95),
+                        'gravity_scale': 0.0,
+                        'max_speed': 0.0,
+                        'damping': 50.0,
+                        'density': 5000.0,
+                        'materials': [shared.footing_material, obs_mat],
+                    },
+                )
+            aoi_anchors = (
+                (-12.5, 11.5, _SKY_PLANE_Z),
+                (10.5, 11.5, _SKY_PLANE_Z),
+            )
+            shadow_range = (2.0, 5.0, 13.0, 19.0)
 
-        # Solid floating sky obstacles (small homing bombs ghost through).
-        obs_mats = [shared.footing_material, obs_mat]
-        obs_col = (0.62, 0.78, 0.96)
-        self._place_slab(
-            'crown', (0.0, 23.0, _SKY_PLANE_Z), 0.0, obs_mats, obs_col
-        )
-        for ox, oy, orot in (
-            (-24.5, 18.8, 0.0),
-            (24.5, 18.8, 0.0),
-            (-35.5, 15.8, 90.0),
-            (35.5, 15.8, -90.0),
-        ):
-            self._place_slab(
-                'wing', (ox, oy, _SKY_PLANE_Z), orot, obs_mats, obs_col
+        # Invisible non-colliding AOI anchors keep the whole map framed even
+        # when testing solo (GameCamera only tracks is_area_of_interest nodes).
+        for apos in aoi_anchors:
+            bs.newnode(
+                'prop',
+                attrs={
+                    'body_scale': 0.2,
+                    'body': 'sphere',
+                    'position': apos,
+                    'gravity_scale': 0.0,
+                    'max_speed': 0.0,
+                    'is_area_of_interest': True,
+                    'materials': [ghost_mat],
+                },
             )
 
         self.background = bs.newnode(
@@ -8593,215 +8868,16 @@ class _BsmMegaSky(bs.Map):
             },
         )
 
-        # --- Interactive _BsmSkyEngine features (no custom node attrs!) ---
-        trigger_cond = (
-            ('they_have_material', shared.player_material),
-            'or',
-            ('they_have_material', shared.object_material),
-        )
-        portal_a = (-31.8, 13.8, _SKY_PLANE_Z)
-        portal_b = (31.8, 13.8, _SKY_PLANE_Z)
-        col_a = (0.34, 0.94, 1.15)
-        col_b = (1.15, 0.70, 0.30)
-
-        pmat_a = bs.Material()
-        pmat_a.add_actions(
-            conditions=trigger_cond,
-            actions=(
-                ('modify_part_collision', 'collide', True),
-                ('modify_part_collision', 'physical', False),
-                ('call', 'at_connect', bs.WeakCallStrict(
-                    self._handle_portal, portal_b, col_a, col_b, -1.0
-                )),
-            ),
-        )
-        pmat_b = bs.Material()
-        pmat_b.add_actions(
-            conditions=trigger_cond,
-            actions=(
-                ('modify_part_collision', 'collide', True),
-                ('modify_part_collision', 'physical', False),
-                ('call', 'at_connect', bs.WeakCallStrict(
-                    self._handle_portal, portal_a, col_b, col_a, 1.0
-                )),
-            ),
-        )
-        for ppos, pmat in ((portal_a, pmat_a), (portal_b, pmat_b)):
-            bs.newnode(
-                'region',
-                attrs={
-                    'position': ppos,
-                    'scale': (2.6, 3.0, 3.0),
-                    'type': 'box',
-                    'materials': [pmat],
-                },
-            )
-        pfx_a = self._make_portal_fx(portal_a, col_a)
-        pfx_b = self._make_portal_fx(portal_b, col_b)
-
-        # Thermal updraft shafts in the clean gaps between center and wings.
-        up_mat = bs.Material()
-        up_mat.add_actions(
-            conditions=trigger_cond,
-            actions=(
-                ('modify_part_collision', 'collide', True),
-                ('modify_part_collision', 'physical', False),
-                ('call', 'at_connect', bs.WeakCallStrict(
-                    self._handle_updraft_overlap, True
-                )),
-                ('call', 'at_disconnect', bs.WeakCallStrict(
-                    self._handle_updraft_overlap, False
-                )),
-            ),
-        )
-        thermal_fx = []
-        for ux in (-16.5, 16.5):
-            bs.newnode(
-                'region',
-                attrs={
-                    'position': (ux, 11.0, _SKY_PLANE_Z),
-                    'scale': (4.0, 13.0, 3.8),
-                    'type': 'box',
-                    'materials': [up_mat],
-                },
-            )
-            markers = [
-                bs.newnode(
-                    'locator',
-                    attrs={
-                        'shape': 'circleOutline',
-                        'position': (ux, 5.0 + i * 3.0, _SKY_PLANE_Z),
-                        'color': (0.72, 0.94, 1.08),
-                        'opacity': 0.35,
-                        'size': [2.4 - 0.15 * i],
-                        'draw_beauty': True,
-                        'drawShadow': False,
-                        'additive': True,
-                    },
-                )
-                for i in range(4)
-            ]
-            thermal_fx.append((markers, ux))
-
-        # Central sky boost ring between center island and high crown.
-        boost_pos = (0.0, 14.5, _SKY_PLANE_Z)
-        boost_mat = bs.Material()
-        boost_mat.add_actions(
-            conditions=trigger_cond,
-            actions=(
-                ('modify_part_collision', 'collide', True),
-                ('modify_part_collision', 'physical', False),
-                ('call', 'at_connect', bs.WeakCallStrict(
-                    self._handle_boost_ring
-                )),
-            ),
-        )
-        bs.newnode(
-            'region',
-            attrs={
-                'position': boost_pos,
-                'scale': (3.0, 3.0, 3.0),
-                'type': 'box',
-                'materials': [boost_mat],
-            },
-        )
-        boost_fx = (
-            bs.newnode(
-                'locator',
-                attrs={
-                    'shape': 'circleOutline',
-                    'position': boost_pos,
-                    'color': (0.48, 0.98, 1.15),
-                    'opacity': 0.72,
-                    'size': [2.9],
-                    'draw_beauty': True,
-                    'drawShadow': False,
-                    'additive': True,
-                },
-            ),
-            bs.newnode(
-                'locator',
-                attrs={
-                    'shape': 'circle',
-                    'position': boost_pos,
-                    'color': (0.48, 0.98, 1.15),
-                    'opacity': 0.18,
-                    'size': [2.2],
-                    'draw_beauty': True,
-                    'drawShadow': False,
-                    'additive': True,
-                },
-            ),
-        )
-
-        # Tethered floating sky bumper buoys (dynamic physics, pass-through
-        # for small homing bombs).
-        buoys: list[tuple[bs.Node, tuple[float, float, float]]] = []
-        for bpos in ((-11.0, 15.8, _SKY_PLANE_Z), (11.0, 15.8, _SKY_PLANE_Z)):
-            buoy = bs.newnode(
-                'prop',
-                attrs={
-                    'body_scale': 1.65,
-                    'body': 'sphere',
-                    'position': bpos,
-                    'mesh': self.preloaddata['buoy_mesh'],
-                    'light_mesh': self.preloaddata['buoy_mesh'],
-                    'mesh_scale': 1.55,
-                    'shadow_size': 0.45,
-                    'color_texture': self.preloaddata['buoy_tex'],
-                    'reflection': 'powerup',
-                    'reflection_scale': (0.5, 0.95, 1.2),
-                    'gravity_scale': 0.0,
-                    'damping': 1.8,
-                    'density': 2.5,
-                    'materials': [shared.object_material, obs_mat],
-                },
-            )
-            buoys.append((buoy, bpos))
-
-        # Restrained sky boundary markers so arena limits stay readable.
-        for cx in (-35.2, 35.2):
-            for cy in (5.2, 28.5):
-                bs.newnode(
-                    'locator',
-                    attrs={
-                        'shape': 'circleOutline',
-                        'position': (cx, cy, _SKY_PLANE_Z),
-                        'color': (0.62, 0.78, 0.95),
-                        'opacity': 0.32,
-                        'size': [1.05],
-                        'draw_beauty': True,
-                        'drawShadow': False,
-                        'additive': True,
-                    },
-                )
-
-        activity.customdata['bsm_sky_engine'] = {
-            'tick': 0,
-            'portal_cd': [],
-            'boost_cd': [],
-            'updraft_nodes': [],
-            'buoys': buoys,
-            'portal_fx': [pfx_a, pfx_b],
-            'boost_fx': boost_fx,
-            'thermal_fx': thermal_fx,
-            'mats': (pmat_a, pmat_b, up_mat, boost_mat),
-        }
-        self._sky_timer: bs.Timer | None = bs.Timer(
-            0.06, bs.WeakCallStrict(self._sky_tick), repeat=True
-        )
-
         gnode = activity.globalsnode
         gnode.happy_thoughts_mode = True
         gnode.shadow_offset = (0.0, 8.0, 5.0)
-        gnode.shadow_range = (2.0, 5.0, 24.0, 32.0)
-        gnode.tint = (1.08, 1.12, 1.24)
-        gnode.ambient_color = (1.08, 1.12, 1.24)
-        gnode.vignette_outer = (0.54, 0.58, 0.68)
+        gnode.shadow_range = shadow_range
+        gnode.tint = (1.12, 1.15, 1.24)
+        gnode.ambient_color = (1.10, 1.14, 1.22)
+        gnode.vignette_outer = (0.56, 0.59, 0.68)
         gnode.vignette_inner = (0.95, 0.95, 0.97)
         gnode.vr_near_clip = 1.0
         self.is_flying = True
-
 
 def _register_ball_game() -> None:
     """The ball game and custom arenas join the game lists (only from the
