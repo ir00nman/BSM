@@ -65,7 +65,11 @@ from typing import TYPE_CHECKING
 
 import babase
 import bascenev1 as bs
-from bascenev1 import _classicassets, _classicmapassets
+from bascenev1 import _classicassets
+try:
+    from bascenev1 import _classicmapassets
+except ImportError:
+    from bascenev1lib import _classicmapassets
 from bascenev1lib.actor.bomb import (
     ArmMessage,
     Blast,
@@ -83,7 +87,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '3.8'
+BSM_VERSION = '3.9'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -6483,6 +6487,11 @@ def _nuke_close_up(gnode: bs.Node, node: bs.Node, saved: dict) -> None:
             if other and other != node and other.getnodetype() == 'spaz':
                 saved['focus'][other] = other.is_area_of_interest
                 other.is_area_of_interest = False
+        act_now = saved.get('act_ref')() if saved.get('act_ref') else bs.getactivity(doraise=False)
+        for anc in _gstate(act_now).get('map_lock_nodes', ()):
+            if anc:
+                saved['focus'][anc] = anc.is_area_of_interest
+                anc.is_area_of_interest = False
     except Exception:
         pass
     bs.emitfx(position=node.position_center, emit_type='distortion',
@@ -8213,6 +8222,317 @@ def _announce(version: str) -> None:
     except Exception:
         pass
 
+# -------------------- Whole-Map Camera Lock Button -------------------------
+
+_MAP_LOCK_CFG = 'bsm_map_lock'
+_map_lock_enabled: bool = False
+_map_lock_timer: babase.AppTimer | None = None
+_map_lock_root: Any = None
+_map_lock_btn: Any = None
+_map_lock_vsize: tuple[float, float] | None = None
+_map_lock_ghost_mat: bs.Material | None = None
+
+
+def _load_map_lock_pref() -> None:
+    global _map_lock_enabled
+    try:
+        _map_lock_enabled = bool(babase.app.config.get(_MAP_LOCK_CFG, False))
+    except Exception:
+        _map_lock_enabled = False
+
+
+def _save_map_lock_pref(val: bool) -> None:
+    try:
+        cfg = babase.app.config
+        cfg[_MAP_LOCK_CFG] = bool(val)
+        cfg.commit()
+    except Exception:
+        pass
+
+
+def _foreground_match_activity() -> Any:
+    """Return active gameplay host activity, or None in menus/overlays."""
+    try:
+        uiv1 = getattr(babase.app, 'ui_v1', None)
+        if uiv1 is not None and getattr(uiv1, 'has_main_window', lambda: False)():
+            return None
+    except Exception:
+        pass
+    act = None
+    try:
+        getter = getattr(bs, 'get_foreground_host_activity', None)
+        if getter is not None:
+            act = getter()
+    except Exception:
+        act = None
+    if act is None:
+        return None
+    if act.__class__.__name__ == 'MainMenuActivity':
+        return None
+    if getattr(act, '_game_over', False):
+        return None
+    if getattr(act, 'globalsnode', None) is None:
+        return None
+    return act
+
+
+def _valid_bounds(b: Any) -> tuple[float, float, float, float, float, float] | None:
+    try:
+        x0, y0, z0, x1, y1, z1 = (float(v) for v in b)
+    except Exception:
+        return None
+    if any(not math.isfinite(v) or abs(v) > 200.0 for v in (x0, y0, z0, x1, y1, z1)):
+        return None
+    if x1 <= x0 or y1 <= y0 or z1 <= z0:
+        return None
+    if (x1 - x0) > 120.0 or (y1 - y0) > 80.0 or (z1 - z0) > 120.0:
+        return None
+    return (x0, y0, z0, x1, y1, z1)
+
+
+def _compute_map_lock_anchors(act: Any) -> list[tuple[float, float, float]]:
+    """Compute 4 invisible corner AOI points enclosing the full playable map."""
+    gnode = act.globalsnode
+    is_flying = bool(getattr(gnode, 'happy_thoughts_mode', False))
+    bounds: tuple[float, float, float, float, float, float] | None = None
+
+    # Prefer the map's own static AOI box so toggling during a nuke zoom or
+    # mid-round never locks onto a shrunken temporary camera box.
+    amap = getattr(act, 'map', None)
+    if amap is not None:
+        try:
+            get_box = getattr(amap, 'get_def_bound_box', None)
+            if get_box is not None:
+                bounds = _valid_bounds(get_box('area_of_interest_bounds'))
+        except Exception:
+            bounds = None
+
+    if bounds is None and _gstate(act).get('nuke_count', 0) == 0:
+        try:
+            bounds = _valid_bounds(gnode.area_of_interest_bounds)
+        except Exception:
+            bounds = None
+
+    # Fallback: union of spawn/flag/powerup map points with slight margin.
+    if bounds is None and amap is not None:
+        defs = getattr(amap, 'defs', None)
+        pts = getattr(defs, 'points', None) if defs is not None else None
+        if isinstance(pts, dict) and pts:
+            xs: list[float] = []
+            ys: list[float] = []
+            zs: list[float] = []
+            for p in pts.values():
+                if isinstance(p, (tuple, list)) and len(p) >= 3:
+                    xs.append(float(p[0]))
+                    ys.append(float(p[1]))
+                    zs.append(float(p[2]))
+            if xs:
+                bounds = (
+                    min(xs) - 2.5,
+                    min(ys) - 1.0,
+                    min(zs) - (0.0 if is_flying else 2.5),
+                    max(xs) + 2.5,
+                    max(ys) + 2.5,
+                    max(zs) + (0.0 if is_flying else 2.5),
+                )
+
+    if bounds is None:
+        return []
+
+    x0, y0, z0, x1, y1, z1 = bounds
+    if is_flying:
+        z_mid = (z0 + z1) * 0.5
+        return [
+            (x0, y0, z_mid),
+            (x1, y0, z_mid),
+            (x0, y1, z_mid),
+            (x1, y1, z_mid),
+        ]
+    # 4 opposite box vertices enclose the full 3D arena volume cleanly.
+    return [
+        (x0, y0, z0),
+        (x1, y0, z1),
+        (x0, y1, z1),
+        (x1, y1, z0),
+    ]
+
+
+def _clear_map_lock_nodes(act: Any) -> None:
+    gs = _gstate(act)
+    nodes = gs.pop('map_lock_nodes', None)
+    if nodes:
+        for anc in nodes:
+            _safe_del(anc)
+    gs['map_lock_applied'] = False
+
+
+def _apply_map_lock(act: Any, enable: bool) -> None:
+    """Spawn or remove invisible AOI corner anchors on act."""
+    global _map_lock_ghost_mat
+    if act is None:
+        return
+    try:
+        with act.context:
+            _clear_map_lock_nodes(act)
+            if not enable:
+                return
+            pts = _compute_map_lock_anchors(act)
+            if not pts:
+                return
+            if _map_lock_ghost_mat is None:
+                mat = bs.Material()
+                mat.add_actions(
+                    actions=(
+                        ('modify_part_collision', 'collide', False),
+                        ('modify_part_collision', 'physical', False),
+                    )
+                )
+                _map_lock_ghost_mat = mat
+            nuke_active = int(_gstate(act).get('nuke_count', 0)) > 0
+            nodes: list[bs.Node] = []
+            for pos in pts:
+                anc = bs.newnode(
+                    'prop',
+                    attrs={
+                        'body_scale': 0.2,
+                        'body': 'sphere',
+                        'position': pos,
+                        'gravity_scale': 0.0,
+                        'max_speed': 0.0,
+                        'is_area_of_interest': not nuke_active,
+                        'materials': [_map_lock_ghost_mat],
+                    },
+                )
+                nodes.append(anc)
+            gs = _gstate(act)
+            gs['map_lock_nodes'] = nodes
+            gs['map_lock_applied'] = True
+    except Exception:
+        logging.exception('BSM: failed to update map lock anchors')
+
+
+def _destroy_map_lock_ui() -> None:
+    global _map_lock_root, _map_lock_btn, _map_lock_vsize
+    root = _map_lock_root
+    _map_lock_root = None
+    _map_lock_btn = None
+    _map_lock_vsize = None
+    if root is not None:
+        try:
+            root.delete()
+        except Exception:
+            pass
+
+
+def _refresh_map_lock_btn() -> None:
+    btn = _map_lock_btn
+    if btn is None:
+        return
+    try:
+        import bauiv1 as bui
+
+        bui.buttonwidget(
+            edit=btn,
+            label='ВСЯ КАРТА' if _map_lock_enabled else 'КАРТА',
+            color=(0.14, 0.54, 0.80) if _map_lock_enabled else (0.22, 0.27, 0.34),
+        )
+    except Exception:
+        pass
+
+
+def _toggle_map_lock() -> None:
+    global _map_lock_enabled
+    _map_lock_enabled = not _map_lock_enabled
+    _save_map_lock_pref(_map_lock_enabled)
+    _refresh_map_lock_btn()
+    act = _foreground_match_activity()
+    if act is not None:
+        _apply_map_lock(act, _map_lock_enabled)
+    try:
+        if _map_lock_enabled:
+            babase.screenmessage(
+                'Камера: вся карта зафиксирована', color=(0.45, 0.90, 1.0)
+            )
+        else:
+            babase.screenmessage('Камера: обычная', color=(0.82, 0.86, 0.92))
+    except Exception:
+        pass
+
+
+def _ensure_map_lock_ui(show: bool) -> None:
+    global _map_lock_root, _map_lock_btn, _map_lock_vsize
+    if not show:
+        if _map_lock_root is not None:
+            _destroy_map_lock_ui()
+        return
+    try:
+        import bauiv1 as bui
+
+        overlay = bui.get_special_widget('overlay_stack')
+        vw, vh = bui.get_virtual_screen_size()
+        vsize = (round(float(vw), 1), round(float(vh), 1))
+        if _map_lock_root is not None and _map_lock_vsize == vsize:
+            try:
+                if _map_lock_root.exists():
+                    return
+            except Exception:
+                return
+        _destroy_map_lock_ui()
+        bw, bh = 122.0, 40.0
+        ox = float(vw) * 0.5 - 242.0
+        oy = float(vh) * 0.5 - 32.0
+        root = bui.containerwidget(
+            parent=overlay,
+            size=(bw, bh),
+            stack_offset=(ox, oy),
+            background=False,
+            claims_left_right=False,
+            claims_tab=False,
+            selection_loop_to_parent=False,
+        )
+        btn = bui.buttonwidget(
+            parent=root,
+            position=(0.0, 0.0),
+            size=(bw, bh),
+            label='ВСЯ КАРТА' if _map_lock_enabled else 'КАРТА',
+            text_scale=0.80,
+            color=(0.14, 0.54, 0.80) if _map_lock_enabled else (0.22, 0.27, 0.34),
+            textcolor=(1.0, 1.0, 1.0),
+            button_type='square',
+            enable_sound=True,
+            selectable=False,
+            on_activate_call=_toggle_map_lock,
+        )
+        _map_lock_root = root
+        _map_lock_btn = btn
+        _map_lock_vsize = vsize
+    except Exception:
+        pass
+
+
+def _map_lock_tick() -> None:
+    act = _foreground_match_activity()
+    if act is None:
+        _ensure_map_lock_ui(False)
+        return
+    _ensure_map_lock_ui(True)
+    if _map_lock_enabled:
+        gs = _gstate(act)
+        if not gs.get('map_lock_applied', False):
+            _apply_map_lock(act, True)
+
+
+def _start_map_lock() -> None:
+    global _map_lock_timer
+    if _map_lock_timer is not None:
+        return
+    _load_map_lock_pref()
+    try:
+        _map_lock_timer = babase.AppTimer(0.25, _map_lock_tick, repeat=True)
+    except Exception:
+        pass
+
+
 # ba_meta export babase.Plugin
 class BSMPlugin(babase.Plugin):
     """BSM: the parry shield, the bomb boosters and the ball game in one
@@ -8283,6 +8603,7 @@ class BSMPlugin(babase.Plugin):
         _register_ball_game()
 
     def on_app_running(self) -> None:
+        _start_map_lock()
         threading.Thread(target=_check_for_updates, daemon=True).start()
 
 _SKY_PLANE_Z = -5.52  # Exact Ballistica kHappyThoughtsZPlane.
