@@ -65,7 +65,7 @@ from typing import TYPE_CHECKING
 
 import babase
 import bascenev1 as bs
-from bascenev1 import _classicassets
+from bascenev1 import _classicassets, _classicmapassets
 from bascenev1lib.actor.bomb import (
     ArmMessage,
     Blast,
@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '3.3'
+BSM_VERSION = '3.4'
 AUDIO_VERSION = '3.2'
 
 # ------------------------------- Настройки --------------------------------
@@ -1177,6 +1177,36 @@ _IMPACT_FRAME_STATE: dict[str, Any] = {
 }
 
 
+def _gstate(activity: Any = None) -> dict[str, Any]:
+    """Per-activity globals state (never store custom attrs on bs.Node)."""
+    if activity is None:
+        activity = bs.getactivity(doraise=False)
+    if activity is None:
+        return {
+            'nuke_count': 0, 'nuke_active': False, 'nuke_saved': None,
+            'if_orig': None, 'panda_v_count': 0, 'panda_orig_v': None,
+        }
+    return activity.customdata.setdefault(
+        'bsm_globals_state',
+        {
+            'nuke_count': 0, 'nuke_active': False, 'nuke_saved': None,
+            'if_orig': None, 'panda_v_count': 0, 'panda_orig_v': None,
+        },
+    )
+
+
+def _attach_fly_pass_mat(bomb: Bomb) -> None:
+    """Let small homing bombs pass right through BSM Mega Sky obstacles."""
+    try:
+        activity = bs.getactivity(doraise=False)
+        pass_mat = (activity.customdata.get('bsm_fly_pass_mat')
+                    if activity is not None else None)
+        if pass_mat is not None and bomb.node:
+            bomb._add_material(pass_mat)  # pylint: disable=protected-access
+    except Exception:
+        pass
+
+
 def _impact_frame(duration: float) -> None:
     """Anime-style impact frame: cool-desaturated tint + tightened vignette."""
     activity = bs.getactivity(doraise=False)
@@ -1191,17 +1221,18 @@ def _impact_frame(duration: float) -> None:
         return  # One at a time, so the original tint & vignette are restored.
     try:
         gnode = activity.globalsnode
-        if getattr(gnode, '_bst_nuke_active', False):
+        gs = _gstate(activity)
+        if gs['nuke_active']:
             return
         orig_tint = tuple(gnode.tint)
-        panda_v = getattr(gnode, '_bst_panda_orig_v', None)
+        panda_v = gs['panda_orig_v']
         if panda_v is not None:
             orig_vo, orig_vi = panda_v
         else:
             orig_vo = tuple(gnode.vignette_outer)
             orig_vi = tuple(gnode.vignette_inner)
         original = (orig_tint, orig_vo, orig_vi)
-        gnode._bst_if_orig = original  # type: ignore[attr-defined]
+        gs['if_orig'] = original
         gnode.tint = (
             orig_tint[0] * 0.52,
             orig_tint[1] * 0.56,
@@ -1231,17 +1262,18 @@ def _impact_frame(duration: float) -> None:
         _IMPACT_FRAME_STATE['on'] = False
         _IMPACT_FRAME_STATE['act_ref'] = None
         _IMPACT_FRAME_STATE['token'] = None
-        if act_ref() is None:
+        act = act_ref()
+        if act is None:
             return
         try:
-            if gnode:
-                if getattr(gnode, '_bst_if_orig', None) == original:
-                    gnode._bst_if_orig = None  # type: ignore[attr-defined]
-                if not getattr(gnode, '_bst_nuke_active', False):
-                    gnode.tint = original[0]
-                    if int(getattr(gnode, '_bst_panda_v_count', 0)) <= 0:
-                        gnode.vignette_outer = original[1]
-                        gnode.vignette_inner = original[2]
+            gs2 = _gstate(act)
+            if gs2['if_orig'] == original:
+                gs2['if_orig'] = None
+            if gnode and not gs2['nuke_active']:
+                gnode.tint = original[0]
+                if gs2['panda_v_count'] <= 0:
+                    gnode.vignette_outer = original[1]
+                    gnode.vignette_inner = original[2]
         except Exception:
             pass
 
@@ -2366,6 +2398,8 @@ def _start_homing(bomb: Bomb, sender: bs.Node | None,
         except Exception:
             pass
 
+    if target is not None and not getattr(bomb, '_bst_ball_game', None):
+        _attach_fly_pass_mat(bomb)
     state: dict[str, Any] = {
         'time': 0.0,
         'target': target,
@@ -3816,20 +3850,21 @@ def _cone_fire(pos: Sequence[float], radius: float) -> None:
 
 def _panda_vignette_on(gnode: bs.Node) -> bool:
     """Apply a restrained muted-gold vignette during Panda Inner Peace."""
-    if not gnode or getattr(gnode, '_bst_nuke_active', False):
+    gs = _gstate()
+    if not gnode or gs['nuke_active']:
         return False
-    count = int(getattr(gnode, '_bst_panda_v_count', 0))
+    count = int(gs['panda_v_count'])
     if count <= 0:
-        if_orig = getattr(gnode, '_bst_if_orig', None)
+        if_orig = gs['if_orig']
         if if_orig is not None:
             orig_vo, orig_vi = if_orig[1], if_orig[2]
         else:
             orig_vo = tuple(gnode.vignette_outer)
             orig_vi = tuple(gnode.vignette_inner)
-        gnode._bst_panda_orig_v = (orig_vo, orig_vi)  # type: ignore[attr-defined]
-    gnode._bst_panda_v_count = count + 1  # type: ignore[attr-defined]
+        gs['panda_orig_v'] = (orig_vo, orig_vi)
+    gs['panda_v_count'] = count + 1
     if not _IMPACT_FRAME_STATE['on']:
-        orig_vo, orig_vi = gnode._bst_panda_orig_v
+        orig_vo, orig_vi = gs['panda_orig_v']
         gnode.vignette_outer = (
             min(1.0, orig_vo[0] * 0.92 + 0.14),
             min(1.0, orig_vo[1] * 0.88 + 0.08),
@@ -3847,13 +3882,14 @@ def _panda_vignette_off(gnode: bs.Node) -> None:
     """Restore vignette once all Panda Inner Peace moves finish."""
     if not gnode:
         return
-    count = max(0, int(getattr(gnode, '_bst_panda_v_count', 0)) - 1)
-    gnode._bst_panda_v_count = count  # type: ignore[attr-defined]
+    gs = _gstate()
+    count = max(0, int(gs['panda_v_count']) - 1)
+    gs['panda_v_count'] = count
     if count == 0:
-        orig_v = getattr(gnode, '_bst_panda_orig_v', None)
-        gnode._bst_panda_orig_v = None  # type: ignore[attr-defined]
+        orig_v = gs['panda_orig_v']
+        gs['panda_orig_v'] = None
         if (orig_v is not None
-                and not getattr(gnode, '_bst_nuke_active', False)
+                and not gs['nuke_active']
                 and not _IMPACT_FRAME_STATE['on']):
             try:
                 gnode.vignette_outer = orig_v[0]
@@ -4139,6 +4175,8 @@ def _fire_shot(spaz: Spaz) -> None:
         BombFactory.get().land_mine_blast_material
     )
     shot._bst_shell = True  # type: ignore[attr-defined]
+    if homing:
+        _attach_fly_pass_mat(shot)
 
     snode = shot.node
     _unleash(snode)
@@ -5976,11 +6014,13 @@ def _qte_finish(spaz: Spaz, success: bool) -> None:
 
 
 def _nuke_begin_fx(gnode: bs.Node) -> dict[str, Any]:
-    """Acquire refcounted nuke globals protection on gnode."""
-    count = int(getattr(gnode, '_bst_nuke_count', 0))
-    if count <= 0 or getattr(gnode, '_bst_nuke_saved', None) is None:
+    """Acquire refcounted nuke globals protection on activity.customdata."""
+    activity = bs.getactivity(doraise=False)
+    gs = _gstate(activity)
+    count = int(gs['nuke_count'])
+    if count <= 0 or gs['nuke_saved'] is None:
         count = 0
-        if_orig = getattr(gnode, '_bst_if_orig', None)
+        if_orig = gs['if_orig']
         if if_orig is not None:
             if len(if_orig) == 3 and isinstance(if_orig[0], tuple):
                 gnode.tint = if_orig[0]
@@ -5988,22 +6028,22 @@ def _nuke_begin_fx(gnode: bs.Node) -> dict[str, Any]:
                 gnode.vignette_inner = if_orig[2]
             else:
                 gnode.tint = if_orig
-            gnode._bst_if_orig = None  # type: ignore[attr-defined]
-        panda_v = getattr(gnode, '_bst_panda_orig_v', None)
+            gs['if_orig'] = None
+        panda_v = gs['panda_orig_v']
         if panda_v is not None:
             gnode.vignette_outer = panda_v[0]
             gnode.vignette_inner = panda_v[1]
-            gnode._bst_panda_orig_v = None  # type: ignore[attr-defined]
-        gnode._bst_nuke_saved = (  # type: ignore[attr-defined]
+            gs['panda_orig_v'] = None
+        gs['nuke_saved'] = (
             tuple(gnode.tint),
             tuple(gnode.ambient_color),
             tuple(gnode.vignette_outer),
             tuple(gnode.vignette_inner),
             tuple(gnode.area_of_interest_bounds),
         )
-    gnode._bst_nuke_count = count + 1  # type: ignore[attr-defined]
-    gnode._bst_nuke_active = True  # type: ignore[attr-defined]
-    orig_tint, orig_amb, orig_vo, orig_vi, orig_aoi = gnode._bst_nuke_saved
+    gs['nuke_count'] = count + 1
+    gs['nuke_active'] = True
+    orig_tint, orig_amb, orig_vo, orig_vi, orig_aoi = gs['nuke_saved']
     return {
         'tint': orig_tint,
         'ambient_color': orig_amb,
@@ -6013,6 +6053,7 @@ def _nuke_begin_fx(gnode: bs.Node) -> dict[str, Any]:
         'slow': gnode.slow_motion,
         'focus': {},
         'fx_released': False,
+        'act_ref': weakref.ref(activity) if activity is not None else None,
     }
 
 
@@ -6024,11 +6065,14 @@ def _nuke_end_fx(gnode: bs.Node, saved: dict[str, Any]) -> None:
     try:
         if not gnode:
             return
-        count = max(0, int(getattr(gnode, '_bst_nuke_count', 0)) - 1)
-        gnode._bst_nuke_count = count  # type: ignore[attr-defined]
+        act_ref = saved.get('act_ref')
+        act = act_ref() if act_ref is not None else bs.getactivity(doraise=False)
+        gs = _gstate(act)
+        count = max(0, int(gs['nuke_count']) - 1)
+        gs['nuke_count'] = count
         if count == 0:
-            orig = getattr(gnode, '_bst_nuke_saved', None)
-            gnode._bst_nuke_active = False  # type: ignore[attr-defined]
+            orig = gs['nuke_saved']
+            gs['nuke_active'] = False
             if orig is not None:
                 try:
                     gnode.tint = orig[0]
@@ -6038,7 +6082,7 @@ def _nuke_end_fx(gnode: bs.Node, saved: dict[str, Any]) -> None:
                     gnode.area_of_interest_bounds = orig[4]
                 except Exception:
                     pass
-            gnode._bst_nuke_saved = None  # type: ignore[attr-defined]
+            gs['nuke_saved'] = None
     except Exception:
         pass
 
@@ -6046,7 +6090,9 @@ def _nuke_end_fx(gnode: bs.Node, saved: dict[str, Any]) -> None:
 def _nuke_tint_step(gnode: bs.Node, tint: tuple, is_last: bool,
                     saved: dict[str, Any]) -> None:
     try:
-        if gnode and int(getattr(gnode, '_bst_nuke_count', 0)) <= 1:
+        act_ref = saved.get('act_ref')
+        act = act_ref() if act_ref is not None else bs.getactivity(doraise=False)
+        if gnode and int(_gstate(act)['nuke_count']) <= 1:
             gnode.tint = tint
     except Exception:
         pass
@@ -6124,25 +6170,31 @@ def _start_nuke(spaz: Spaz) -> None:
                       count=3, scale=0.7, spread=0.05, chunk_type='spark')
             # Calm rising smoke ring every ~0.6 s during countdown.
             if int(tnow * 20) % 12 == 0:
-                fpos = node.position
-                sring = bs.newnode(
-                    'locator',
-                    attrs={
-                        'shape': 'circleOutline',
-                        'color': (0.72, 0.66, 0.60),
-                        'opacity': 0.36,
-                        'draw_beauty': False,
-                        'additive': False,
-                    },
-                )
-                scomb = bs.newnode('combine', owner=sring, attrs={'size': 3})
-                scomb.connectattr('output', sring, 'position')
-                scomb.input0 = fpos[0]
-                scomb.input2 = fpos[2]
-                bs.animate(scomb, 'input1', {0: fpos[1] + 0.1, 0.9: fpos[1] + 2.1})
-                bs.animate_array(sring, 'size', 1, {0: [0.6], 0.9: [2.8]})
-                bs.animate(sring, 'opacity', {0: 0.36, 0.9: 0.0})
-                bs.timer(0.95, bs.CallStrict(_safe_del, sring))
+                try:
+                    fpos = node.position
+                    sring = bs.newnode(
+                        'locator',
+                        attrs={
+                            'shape': 'circleOutline',
+                            'color': (0.72, 0.66, 0.60),
+                            'opacity': 0.36,
+                            'draw_beauty': False,
+                            'additive': False,
+                        },
+                    )
+                    scomb = bs.newnode('combine', owner=sring,
+                                       attrs={'size': 3})
+                    scomb.connectattr('output', sring, 'position')
+                    scomb.input0 = fpos[0]
+                    scomb.input2 = fpos[2]
+                    bs.animate(scomb, 'input1',
+                               {0: fpos[1] + 0.1, 0.9: fpos[1] + 2.1})
+                    bs.animate_array(sring, 'size', 1,
+                                     {0: [0.6], 0.9: [2.8]})
+                    bs.animate(sring, 'opacity', {0: 0.36, 0.9: 0.0})
+                    bs.timer(0.95, bs.CallStrict(_safe_del, sring))
+                except Exception:
+                    pass
             if int(tnow * 20) % 5 == 0:
                 _snd('tick', 0.7, pos)
             if tnow >= NUKE_COUNTDOWN - NUKE_SLOWMO and not saved.get('zoomed'):
@@ -6160,6 +6212,8 @@ def _start_nuke(spaz: Spaz) -> None:
             _nuke_end_fx(gnode, saved)
             _safe_del(text)
             _safe_del(count)
+            if node:
+                node.invincible = False
             spaz._bst_qte = None
 
     holder.append(bs.Timer(0.05, _tick, repeat=True))
@@ -6197,7 +6251,9 @@ def _restore_world(gnode: bs.Node, saved: dict) -> None:
     if saved.pop('slow_held', False):
         _slowmo_off(gnode)
     try:
-        if gnode and int(getattr(gnode, '_bst_nuke_count', 1)) <= 1:
+        act_ref = saved.get('act_ref')
+        act = act_ref() if act_ref is not None else bs.getactivity(doraise=False)
+        if gnode and int(_gstate(act)['nuke_count']) <= 1:
             gnode.area_of_interest_bounds = saved['aoi']
         for other, val in saved['focus'].items():
             if other:
@@ -6498,6 +6554,7 @@ def _fire_ice_orb(spaz: Spaz) -> None:
         owner=node,
     ).autoretain()
     orb._bst_ice_orb = True  # type: ignore[attr-defined]
+    _attach_fly_pass_mat(orb)
     orb._bst_levitate = target is not None  # type: ignore[attr-defined]
     orb._bst_unparriable = False  # type: ignore[attr-defined]
     orb.hit_subtype = 'normal'
@@ -7606,6 +7663,29 @@ def _patched_bomb_handlemessage(self: Bomb, msg: Any) -> Any:
 def _patched_bomb_handle_impact(self: Bomb) -> None:
     if not self.node:
         return
+    # Small homing bombs pass right through BSM Mega Sky floating obstacles.
+    try:
+        activity = bs.getactivity(doraise=False)
+        obs_mat = (activity.customdata.get('bsm_fly_obs_mat')
+                   if activity is not None else None)
+        if obs_mat is not None:
+            opposing = bs.getcollision().opposingnode
+            if opposing and obs_mat in getattr(opposing, 'materials', ()):
+                is_small_homing = (
+                    getattr(self, '_bst_ice_orb', False)
+                    or getattr(self, '_bst_levitate', False)
+                    or (
+                        getattr(self, '_bst_shell', False)
+                        and bool((getattr(self, '_bst_shell_state', None)
+                                  or {}).get('homing'))
+                    )
+                )
+                if is_small_homing:
+                    return
+    except bs.NotFoundError:
+        pass
+    except Exception:
+        pass
     if getattr(self, '_bst_levitate', False):
         # Homing after our punch: only its target sets it off; walls,
         # floors, props, our owner and bystanders are ignored.
@@ -7945,14 +8025,204 @@ class BSMPlugin(babase.Plugin):
     def on_app_running(self) -> None:
         threading.Thread(target=_check_for_updates, daemon=True).start()
 
+class _MegaSkyDefs:
+    """Bounds and spawns for the 3x flying sky map (XY plane, z = -5.5)."""
+
+    points: dict[str, tuple[float, ...]] = {
+        'ffa_spawn1': (-34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
+        'ffa_spawn2': (34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
+        'ffa_spawn3': (-6.0, 9.2, -5.5, 1.4, 1.4, 0.1),
+        'ffa_spawn4': (6.0, 9.2, -5.5, 1.4, 1.4, 0.1),
+        'ffa_spawn5': (0.0, 30.2, -5.5, 1.4, 1.4, 0.1),
+        'ffa_spawn6': (0.0, 5.8, -5.5, 1.6, 1.4, 0.1),
+        'spawn1': (-34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
+        'spawn2': (34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
+        'flag1': (-36.0, 8.5, -5.5),
+        'flag2': (36.0, 8.5, -5.5),
+        'flag3': (0.0, 5.5, -5.5),
+        'flag4': (0.0, 29.8, -5.5),
+        'flag_default': (0.0, 13.0, -5.5),
+        'spawn_by_flag1': (-34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
+        'spawn_by_flag2': (34.0, 8.6, -5.5, 1.5, 1.4, 0.1),
+        'spawn_by_flag3': (-1.4, 5.6, -5.5, 1.0, 0.7, 0.1),
+        'spawn_by_flag4': (0.5, 30.0, -5.5, 0.8, 0.7, 0.1),
+        'powerup_spawn1': (-28.0, 12.2, -5.5),
+        'powerup_spawn2': (28.0, 12.2, -5.5),
+        'powerup_spawn3': (-20.0, 24.5, -5.5),
+        'powerup_spawn4': (20.0, 24.5, -5.5),
+        'powerup_spawn5': (0.0, 16.5, -5.5),
+        'powerup_spawn6': (0.0, 30.2, -5.5),
+    }
+    boxes: dict[str, tuple[float, ...]] = {
+        'area_of_interest_bounds': (
+            0.0, 17.5, -5.4, 0.0, 0.0, 0.0, 102.0, 46.0, 2.0
+        ),
+        'map_bounds': (
+            0.0, 17.5, -5.7, 0.0, 0.0, 0.0, 124.0, 66.0, 16.0
+        ),
+    }
+
+
+class _BsmMegaSky(bs.Map):
+    """Huge ~3x Happy Thoughts flying map with solid sky obstacles that
+    small homing bombs pass right through."""
+
+    defs = _MegaSkyDefs
+    name = 'BSM Меганебо'
+
+    @classmethod
+    def get_play_types(cls) -> list[str]:
+        return ['melee', 'keep_away', 'team_flag', 'conquest',
+                'king_of_the_hill']
+
+    @classmethod
+    def get_preview_texture_spec(cls) -> Any:
+        from bauiv1 import _classiccatalogassets as uicatalogassets
+        return uicatalogassets.textures.always_land_preview
+
+    @classmethod
+    def on_preload(cls) -> Any:
+        return {
+            'mesh': _classicmapassets.meshes.always_land_level.get(),
+            'bottom_mesh': (
+                _classicmapassets.meshes.always_land_level_bottom.get()
+            ),
+            'bgmesh': _classicmapassets.meshes.always_land_bg.get(),
+            'collision_mesh': (
+                _classicmapassets.meshes.always_land_level_collide.get()
+            ),
+            'tex': _classicmapassets.textures.always_land_level_color.get(),
+            'bgtex': _classicmapassets.textures.always_land_bgcolor.get(),
+            'vr_fill_mound_mesh': (
+                _classicmapassets.meshes.always_land_vrfill_mound.get()
+            ),
+            'vr_fill_mound_tex': _classicmapassets.textures.vr_fill_mound.get(),
+            'obs_mesh': _classicmapassets.meshes.bridgit_level_top.get(),
+            'obs_collide': _classicmapassets.meshes.bridgit_level_collide.get(),
+            'obs_tex': _classicmapassets.textures.bridgit_level_color.get(),
+        }
+
+    @classmethod
+    def get_music_type(cls) -> bs.MusicType:
+        return bs.MusicType.FLYING
+
+    def __init__(self) -> None:
+        super().__init__(vr_overlay_offset=(0, -3.7, 2.5))
+        shared = SharedObjects.get()
+        activity = bs.getactivity()
+
+        # Bidirectional zero-collision pair: obstacles stay solid to fighters
+        # and ordinary bombs while small homing bombs fly straight through.
+        obs_mat = bs.Material()
+        pass_mat = bs.Material()
+        obs_mat.add_actions(
+            conditions=('they_have_material', pass_mat),
+            actions=(
+                ('modify_part_collision', 'collide', False),
+                ('modify_part_collision', 'physical', False),
+            ),
+        )
+        pass_mat.add_actions(
+            conditions=('they_have_material', obs_mat),
+            actions=(
+                ('modify_part_collision', 'collide', False),
+                ('modify_part_collision', 'physical', False),
+            ),
+        )
+        activity.customdata['bsm_fly_obs_mat'] = obs_mat
+        activity.customdata['bsm_fly_pass_mat'] = pass_mat
+
+        # 3x tiled base sky islands (wide ~90m flying archipelago).
+        self.node = None
+        for idx, xpos in enumerate((-30.0, 0.0, 30.0)):
+            island = bs.newnode(
+                'terrain',
+                delegate=self if idx == 1 else None,
+                attrs={
+                    'position': (xpos, 0.0, 0.0),
+                    'collision_mesh': self.preloaddata['collision_mesh'],
+                    'mesh': self.preloaddata['mesh'],
+                    'color_texture': self.preloaddata['tex'],
+                    'materials': [shared.footing_material],
+                },
+            )
+            if idx == 1:
+                self.node = island
+            bs.newnode(
+                'terrain',
+                attrs={
+                    'position': (xpos, 0.0, 0.0),
+                    'mesh': self.preloaddata['bottom_mesh'],
+                    'lighting': False,
+                    'color_texture': self.preloaddata['tex'],
+                },
+            )
+
+        # Solid floating obstacles centered on z = -5.5 (bridgit sits at z~-1.5).
+        obs_layout = (
+            ((-20.0, 20.0, -4.0), (0.0, 0.0, -8.0)),   # Upper-left slab
+            ((20.0, 20.0, -4.0), (0.0, 0.0, 8.0)),     # Upper-right slab
+            ((0.0, 25.0, -4.0), (0.0, 0.0, 0.0)),      # High center crown
+            ((-15.0, 12.0, -4.0), (0.0, 0.0, 90.0)),   # Left-mid baffle
+            ((15.0, 12.0, -4.0), (0.0, 0.0, 90.0)),    # Right-mid baffle
+            ((-40.0, 16.0, -4.0), (0.0, 0.0, 72.0)),   # Far-left shield
+            ((40.0, 16.0, -4.0), (0.0, 0.0, -72.0)),   # Far-right shield
+        )
+        for opos, orot in obs_layout:
+            bs.newnode(
+                'terrain',
+                attrs={
+                    'position': opos,
+                    'rotate': orot,
+                    'mesh': self.preloaddata['obs_mesh'],
+                    'collision_mesh': self.preloaddata['obs_collide'],
+                    'color_texture': self.preloaddata['obs_tex'],
+                    'color': (0.68, 0.78, 0.94),
+                    'materials': [shared.footing_material, obs_mat],
+                },
+            )
+
+        self.background = bs.newnode(
+            'terrain',
+            attrs={
+                'mesh': self.preloaddata['bgmesh'],
+                'lighting': False,
+                'background': True,
+                'color_texture': self.preloaddata['bgtex'],
+            },
+        )
+        bs.newnode(
+            'terrain',
+            attrs={
+                'mesh': self.preloaddata['vr_fill_mound_mesh'],
+                'lighting': False,
+                'vr_only': True,
+                'color': (0.2, 0.25, 0.2),
+                'background': True,
+                'color_texture': self.preloaddata['vr_fill_mound_tex'],
+            },
+        )
+
+        gnode = activity.globalsnode
+        gnode.happy_thoughts_mode = True
+        gnode.shadow_offset = (0.0, 8.0, 5.0)
+        gnode.tint = (1.10, 1.14, 1.24)
+        gnode.ambient_color = (1.10, 1.14, 1.24)
+        gnode.vignette_outer = (0.56, 0.58, 0.68)
+        gnode.vignette_inner = (0.95, 0.95, 0.96)
+        gnode.vr_near_clip = 1.0
+        self.is_flying = True
+
+
 def _register_ball_game() -> None:
-    """The ball game and its arena join the game lists (only from the copy
-    that patched the game, so they're never listed twice)."""
-    try:
-        if _BallArena.name not in babase.app.classic.maps:
-            bs.register_map(_BallArena)
-    except Exception:
-        logging.exception('BSM: could not add the ball arena')
+    """The ball game and custom arenas join the game lists (only from the
+    copy that patched the game, so they're never listed twice)."""
+    for map_cls in (_BallArena, _BsmMegaSky):
+        try:
+            if map_cls.name not in babase.app.classic.maps:
+                bs.register_map(map_cls)
+        except Exception:
+            logging.exception('BSM: could not add map %s', map_cls.name)
     try:
         exports = babase.app.meta.scanresults.exports.setdefault(
             'bascenev1.GameActivity', [])
