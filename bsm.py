@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '4.3'
+BSM_VERSION = '4.4'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -10747,8 +10747,14 @@ def _bsm_no_slowmo_active(act: Any = None) -> bool:
 
 def _hero_local_players(act: Any) -> list[Any]:
     out: list[Any] = []
+    fallback: list[Any] = []
     players = getattr(act, 'players', None) or ()
     for p in players:
+        try:
+            if getattr(p, 'exists', lambda: True)():
+                fallback.append(p)
+        except Exception:
+            fallback.append(p)
         try:
             sp = p.sessionplayer
             if not sp or not sp.exists():
@@ -10765,7 +10771,7 @@ def _hero_local_players(act: Any) -> list[Any]:
             out.append(p)
         except Exception:
             continue
-    return out
+    return out if out else fallback
 
 
 def _hero_pick_target(act: Any) -> Any:
@@ -11080,6 +11086,7 @@ def _hero_ensure_btn(act: Any) -> None:
         _hero_btn_vsize = vsize
         _hero_btn_label_cache = lbl_col
     except Exception:
+        logging.exception('BSM: _hero_ensure_btn failed')
         _hero_destroy_btn()
 
 
@@ -11410,22 +11417,37 @@ def _hero_ensure_panel(act: Any) -> None:
                 and tint_tex is not None
                 and mask_texture is not None
             ):
-                bui.buttonwidget(
-                    parent=root,
-                    button_type='square',
-                    position=(cx, cy),
-                    size=(card_w, card_h),
-                    texture=icon_tex,
-                    tint_texture=tint_tex,
-                    mask_texture=mask_texture,
-                    label='',
-                    color=(1.0, 1.0, 1.0),
-                    tint_color=hcol,
-                    tint2_color=hhi,
-                    enable_sound=True,
-                    selectable=False,
-                    on_activate_call=bui.CallStrict(_hero_card_click, hid),
-                )
+                try:
+                    bui.buttonwidget(
+                        parent=root,
+                        button_type='square',
+                        position=(cx, cy),
+                        size=(card_w, card_h),
+                        texture=icon_tex,
+                        tint_texture=tint_tex,
+                        mask_texture=mask_texture,
+                        label='',
+                        color=(1.0, 1.0, 1.0),
+                        tint_color=hcol,
+                        tint2_color=hhi,
+                        enable_sound=True,
+                        selectable=False,
+                        on_activate_call=bui.CallStrict(_hero_card_click, hid),
+                    )
+                except Exception:
+                    bui.buttonwidget(
+                        parent=root,
+                        button_type='square',
+                        position=(cx, cy),
+                        size=(card_w, card_h),
+                        label=name[:2].upper(),
+                        text_scale=1.05,
+                        color=hcol,
+                        textcolor=(1.0, 1.0, 1.0),
+                        enable_sound=True,
+                        selectable=False,
+                        on_activate_call=bui.CallStrict(_hero_card_click, hid),
+                    )
             else:
                 bui.buttonwidget(
                     parent=root,
@@ -11491,40 +11513,45 @@ def _hero_ensure_panel(act: Any) -> None:
         st['card_frames'] = card_frames
         st['card_labels'] = card_labels
     except Exception:
+        logging.exception('BSM: _hero_ensure_panel failed')
         _hero_destroy_panel()
 
 
 def _hero_pick_ui_tick() -> None:
     """Вызывается из _map_lock_tick() в контексте приложения (без bs.time!)."""
     global _hero_panel_open, _hero_panel_auto_close_at, _hero_panel_rev
-    _hero_load_prefs()
-    act = _foreground_match_activity()
-    if not _hero_activity_supports_heroes(act):
-        _hero_panel_open = False
-        _hero_panel_auto_close_at = 0.0
-        _hero_destroy_btn()
-        _hero_destroy_panel()
-        return
-    # Hide corner toggle in BallGame; show in all regular/custom modes.
-    if act not in _hero_panel_seen_acts:
-        _hero_panel_seen_acts.add(act)
-        if _heroes_enabled and _hero_local_players(act):
-            _hero_panel_open = True
-            _hero_panel_auto_close_at = babase.apptime() + _HERO_AUTO_HIDE_SEC
-            _hero_panel_rev += 1
-    _hero_ensure_btn(act)
-    if _hero_panel_open:
-        if (
-            _hero_panel_auto_close_at > 0.0
-            and babase.apptime() >= _hero_panel_auto_close_at
-        ):
+    try:
+        _hero_load_prefs()
+        act = _foreground_match_activity()
+        if not _hero_activity_supports_heroes(act):
             _hero_panel_open = False
             _hero_panel_auto_close_at = 0.0
+            _hero_destroy_btn()
             _hero_destroy_panel()
             return
-        _hero_ensure_panel(act)
-    else:
-        _hero_destroy_panel()
+        # Mark match seen only after players actually join (not during empty transition_in).
+        locals_now = _hero_local_players(act)
+        if act not in _hero_panel_seen_acts and locals_now:
+            _hero_panel_seen_acts.add(act)
+            if _heroes_enabled:
+                _hero_panel_open = True
+                _hero_panel_auto_close_at = babase.apptime() + _HERO_AUTO_HIDE_SEC
+                _hero_panel_rev += 1
+        _hero_ensure_btn(act)
+        if _hero_panel_open:
+            if (
+                _hero_panel_auto_close_at > 0.0
+                and babase.apptime() >= _hero_panel_auto_close_at
+            ):
+                _hero_panel_open = False
+                _hero_panel_auto_close_at = 0.0
+                _hero_destroy_panel()
+                return
+            _hero_ensure_panel(act)
+        else:
+            _hero_destroy_panel()
+    except Exception:
+        logging.exception('BSM: _hero_pick_ui_tick failed')
 
 
 # ba_meta export babase.Plugin
