@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '4.6'
+BSM_VERSION = '4.7'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -2295,15 +2295,24 @@ def _norm(vec: Sequence[float]) -> tuple[tuple[float, float, float], float]:
 
 # Slow motion is shared by the panda deflect and the nuke close-up: it's on
 # while anyone holds it and goes back to what it was once all let go.
-_SLOWMO: dict[str, Any] = {'count': 0, 'orig': False, 'gnode': None}
+_SLOWMO: dict[str, Any] = {'count': 0, 'orig': False, 'gnode': None, 'act_ref': None}
+
+
+def _slowmo_reset() -> None:
+    _SLOWMO.update(count=0, orig=False, gnode=None, act_ref=None)
 
 
 def _slowmo_on(gnode: bs.Node) -> None:
     activity = bs.getactivity(doraise=False)
+    prev_act = _SLOWMO['act_ref']() if _SLOWMO.get('act_ref') is not None else None
     if (_SLOWMO['count'] <= 0 or _SLOWMO['gnode'] is not gnode
-            or _SLOWMO.get('act') is not activity):
-        _SLOWMO.update(count=0, orig=bool(gnode.slow_motion),
-                       gnode=gnode, act=activity)
+            or prev_act is not activity):
+        _SLOWMO.update(
+            count=0,
+            orig=bool(gnode.slow_motion),
+            gnode=gnode,
+            act_ref=weakref.ref(activity) if activity is not None else None,
+        )
     _SLOWMO['count'] += 1
     gnode.slow_motion = True
 
@@ -2317,6 +2326,7 @@ def _slowmo_off(gnode: bs.Node) -> None:
             gnode.slow_motion = _SLOWMO['orig']
         except Exception:
             pass
+        _slowmo_reset()
 
 
 def _team(spaz: Spaz) -> Any:
@@ -8151,7 +8161,7 @@ def _ssl_context() -> ssl.SSLContext:
 
 def _fetch(name: str, context: ssl.SSLContext) -> str | None:
     request = urllib.request.Request(
-        RAW_URL + name,
+        f'{RAW_URL}{name}?cb={random.randint(1, 1000000000)}',
         headers={'User-Agent': 'BSM-updater', 'Cache-Control': 'no-cache'},
     )
     with urllib.request.urlopen(request, timeout=15, context=context) as resp:
@@ -8236,7 +8246,7 @@ _map_lock_timer: babase.AppTimer | None = None
 _map_lock_root: Any = None
 _map_lock_btn: Any = None
 _map_lock_vsize: tuple[float, float] | None = None
-_map_lock_ghost_mat: bs.Material | None = None
+_last_fg_act_ref: weakref.ref | None = None
 
 
 def _load_map_lock_pref() -> None:
@@ -8274,6 +8284,15 @@ def _foreground_match_activity() -> Any:
     if act is None:
         return None
     if act.__class__.__name__ == 'MainMenuActivity':
+        return None
+    if not isinstance(act, bs.GameActivity):
+        return None
+    if getattr(act, 'expired', False):
+        return None
+    try:
+        if getattr(act, 'has_ended', lambda: False)():
+            return None
+    except Exception:
         return None
     if getattr(act, '_game_over', False):
         return None
@@ -8374,8 +8393,7 @@ def _clear_map_lock_nodes(act: Any) -> None:
 
 def _apply_map_lock(act: Any, enable: bool) -> None:
     """Spawn or remove invisible AOI corner anchors on act."""
-    global _map_lock_ghost_mat
-    if act is None:
+    if act is None or getattr(act, 'expired', False):
         return
     try:
         with act.context:
@@ -8385,7 +8403,9 @@ def _apply_map_lock(act: Any, enable: bool) -> None:
             pts = _compute_map_lock_anchors(act)
             if not pts:
                 return
-            if _map_lock_ghost_mat is None:
+            gs = _gstate(act)
+            mat = gs.get('map_lock_ghost_mat')
+            if mat is None:
                 mat = bs.Material()
                 mat.add_actions(
                     actions=(
@@ -8393,8 +8413,8 @@ def _apply_map_lock(act: Any, enable: bool) -> None:
                         ('modify_part_collision', 'physical', False),
                     )
                 )
-                _map_lock_ghost_mat = mat
-            nuke_active = int(_gstate(act).get('nuke_count', 0)) > 0
+                gs['map_lock_ghost_mat'] = mat
+            nuke_active = int(gs.get('nuke_count', 0)) > 0
             nodes: list[bs.Node] = []
             for pos in pts:
                 anc = bs.newnode(
@@ -8406,11 +8426,10 @@ def _apply_map_lock(act: Any, enable: bool) -> None:
                         'gravity_scale': 0.0,
                         'max_speed': 0.0,
                         'is_area_of_interest': not nuke_active,
-                        'materials': [_map_lock_ghost_mat],
+                        'materials': [mat],
                     },
                 )
                 nodes.append(anc)
-            gs = _gstate(act)
             gs['map_lock_nodes'] = nodes
             gs['map_lock_applied'] = True
     except Exception:
@@ -8516,16 +8535,45 @@ def _ensure_map_lock_ui(show: bool) -> None:
         pass
 
 
+def _cleanup_stale_match_state(cur_act: Any) -> None:
+    _punch_bonus[0] = None
+    for k in list(_blast_bonus):
+        if not k:
+            _blast_bonus.pop(k, None)
+    prev_if = _IMPACT_FRAME_STATE['act_ref']() if _IMPACT_FRAME_STATE.get('act_ref') is not None else None
+    if prev_if is None or prev_if is not cur_act:
+        _IMPACT_FRAME_STATE['on'] = False
+        _IMPACT_FRAME_STATE['act_ref'] = None
+        _IMPACT_FRAME_STATE['token'] = None
+    prev_sl = _SLOWMO['act_ref']() if _SLOWMO.get('act_ref') is not None else None
+    if prev_sl is None or prev_sl is not cur_act:
+        _slowmo_reset()
+    _FX_TIMERS.clear()
+    _NUKE_TIMERS.clear()
+
+
 def _map_lock_tick() -> None:
-    act = _foreground_match_activity()
-    if act is None:
-        _ensure_map_lock_ui(False)
-        return
-    _ensure_map_lock_ui(True)
-    if _map_lock_enabled:
-        gs = _gstate(act)
-        if not gs.get('map_lock_applied', False):
-            _apply_map_lock(act, True)
+    global _last_fg_act_ref
+    try:
+        act = _foreground_match_activity()
+        if act is not None:
+            prev_act = _last_fg_act_ref() if _last_fg_act_ref is not None else None
+            if prev_act is not act:
+                _cleanup_stale_match_state(act)
+                _last_fg_act_ref = weakref.ref(act)
+            _ensure_map_lock_ui(True)
+            if _map_lock_enabled:
+                gs = _gstate(act)
+                if not gs.get('map_lock_applied', False):
+                    _apply_map_lock(act, True)
+        else:
+            prev_act = _last_fg_act_ref() if _last_fg_act_ref is not None else None
+            if prev_act is not None and (getattr(prev_act, 'expired', False) or getattr(prev_act, '_game_over', False)):
+                _cleanup_stale_match_state(None)
+                _last_fg_act_ref = None
+            _ensure_map_lock_ui(False)
+    except Exception:
+        logging.exception('BSM: _map_lock_tick failed')
 
 
 def _start_map_lock() -> None:
