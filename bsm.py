@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '4.5'
+BSM_VERSION = '4.6'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -8784,16 +8784,49 @@ def _on_super_throw_check(spaz: Spaz, held: bs.Node | None) -> None:
 
 
 def _schedule_super_throw(spaz: Spaz, held: bs.Node | None) -> None:
-    if not held or not _charged(spaz):
+    if not held or not (
+        _charged(spaz) or getattr(spaz, '_ab_active', False)
+    ):
         return
+    token = object()
+    spaz._st_poll_token = token  # type: ignore[attr-defined]
     sp_ref = weakref.ref(spaz)
+    act = bs.getactivity(doraise=False)
+    act_ref = weakref.ref(act) if act is not None else None
+    state = {'ticks': 0}
 
-    def _run() -> None:
+    def _stop(sp: Spaz | None) -> None:
+        if sp is not None and getattr(sp, '_st_poll_token', None) is token:
+            sp._st_poll_token = None  # type: ignore[attr-defined]
+            sp._st_poll_timer = None  # type: ignore[attr-defined]
+
+    def _poll() -> None:
         sp = sp_ref()
-        if sp is not None and held:
-            _on_super_throw_check(sp, held)
+        if sp is None or getattr(sp, '_st_poll_token', None) is not token:
+            return
+        cur_act = bs.getactivity(doraise=False)
+        if (
+            (act_ref is not None and cur_act is not act_ref())
+            or not sp.node
+            or not sp.is_alive()
+            or not held
+        ):
+            _stop(sp)
+            return
+        state['ticks'] += 1
+        # Wait until the engine actually releases hold_node (throw windup on Android).
+        if sp.node.hold_node == held:
+            if state['ticks'] >= 18:  # 18 * 0.02s = 0.36s max wait.
+                _stop(sp)
+            return
+        _stop(sp)
+        _on_super_throw_check(sp, held)
 
-    bs.timer(0.02, _run)
+    spaz._st_poll_timer = bs.Timer(  # type: ignore[attr-defined]
+        0.02,
+        _poll,
+        repeat=True,
+    )
 
 
 # ba_meta export babase.Plugin
