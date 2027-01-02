@@ -43,9 +43,10 @@ BombSquad 1.8.x. Один мод: щит, усилители, 35 встроен�
 Режим «Мячик» (в списке игр, карта «BSM Арена»): мяч летит по кругу,
 отбивай кулаком; пропустил — минус жизнь.
 
-Режим «Арена героев» (на любой карте): короткие раунды с выбором
-бойца перед каждым раундом. 7 героев (Обычный, Повар, Т-1000, Мороз,
-Громила, Волшебник, Сапёр) и переключаемый в настройках Универсал.
+Бойцы (поверх любых ванильных режимов): кнопка «БОЕЦ» в правом верхнем
+углу открывает выбор из 7 героев (Обычный, Повар, Т-1000, Мороз,
+Громила, Волшебник, Сапёр) и отдельно включаемого Универсала.
+Все режимы, жизни, очки и карты настраиваются ванильно.
 
 Работает и на «Счастливых мыслях»: направления и расстояния считаются в 3D.
 Мод нужен только хосту: в сетевой игре всё считается на сервере.
@@ -91,7 +92,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '4.2'
+BSM_VERSION = '4.3'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -1221,6 +1222,7 @@ def _charge_expired(spaz: Spaz) -> None:
 
 def _clear_all(spaz: Spaz) -> None:
     _hero_clear(spaz)
+    _hero_clear_tag(spaz)
     spaz._ab_stored = 0.0
     spaz._ab_absorbed = 0.0
     spaz._ab_charge_timer = None
@@ -1390,7 +1392,7 @@ def _attach_fly_pass_mat(bomb: Bomb) -> None:
 def _impact_frame(duration: float) -> None:
     """Anime-style impact frame: cool-desaturated tint + tightened vignette."""
     activity = bs.getactivity(doraise=False)
-    if activity is None or getattr(activity, '_bsm_no_slowmo', False):
+    if activity is None or _bsm_no_slowmo_active(activity):
         return
     prev_ref = _IMPACT_FRAME_STATE['act_ref']
     if (
@@ -2248,8 +2250,6 @@ def _patched_pickup_press(self: Spaz) -> None:
     if getattr(self, '_bst_qte', None) is not None:
         _orig_pickup_press(self)
         return
-    if _hero_arena_on_input(self, 'pickup'):
-        return
     held = self.node.hold_node if self.node else None
     if USE_DOUBLE_TAP_GRAB and hasattr(self, '_ab_active') and self.node:
         now = bs.time()
@@ -2271,8 +2271,6 @@ def _patched_pickup_press(self: Spaz) -> None:
 def _patched_hold_position_press(self: Spaz) -> None:
     if getattr(self, '_bst_qte', None) is not None:
         _orig_hold_position_press(self)
-        return
-    if _hero_arena_on_input(self, 'hold_position'):
         return
     if USE_HOLD_POSITION and hasattr(self, '_ab_active') and _can_shield(self):
         _activate_shield(self)
@@ -4150,7 +4148,7 @@ def _start_panda(spaz: Spaz, bomb: Bomb, state: dict) -> None:
     node = spaz.node
     act_now = bs.getactivity(doraise=False)
     state['panda_done'] = True
-    if getattr(act_now, '_bsm_no_slowmo', False):
+    if _bsm_no_slowmo_active(act_now):
         bpos = bomb.node.position
         gold = (0.94, 0.76, 0.30)
         jade = (0.30, 0.72, 0.58)
@@ -6517,7 +6515,7 @@ _NUKE_TIMERS: list[list] = []
 def _nuke_close_up(gnode: bs.Node, node: bs.Node, saved: dict) -> None:
     """The very last moment: slow motion and the camera closing in."""
     act_check = saved.get('act_ref')() if saved.get('act_ref') else bs.getactivity(doraise=False)
-    if getattr(act_check, '_bsm_no_slowmo', False):
+    if _bsm_no_slowmo_active(act_check):
         bs.emitfx(position=node.position_center, emit_type='distortion', spread=2.0)
         _seq(node.position, (0, 'orchestra_hit_big2', 0.8), (0, 'hiss', 0.8))
         return
@@ -7659,22 +7657,16 @@ def _patched_init(self: Spaz, *args: Any, **kwargs: Any) -> None:
 def _patched_on_move(self: Spaz, x: float, y: float) -> None:
     self._bst_stick_lr = float(x)
     self._bst_stick_ud = float(y)
-    if _hero_arena_on_input(self, 'move', float(x)):
-        return
     _orig_on_move(self, x, y)
 
 
 def _patched_on_move_up_down(self: Spaz, value: float) -> None:
     self._bst_stick_ud = float(value)
-    if _hero_arena_on_input(self, 'up_down', float(value)):
-        return
     _orig_on_move_up_down(self, value)
 
 
 def _patched_on_move_left_right(self: Spaz, value: float) -> None:
     self._bst_stick_lr = float(value)
-    if _hero_arena_on_input(self, 'left_right', float(value)):
-        return
     _orig_on_move_left_right(self, value)
 
 def _patched_handlemessage(self: Spaz, msg: Any) -> Any:
@@ -7811,6 +7803,7 @@ def _patched_handlemessage(self: Spaz, msg: Any) -> Any:
         _end_ice_fists(self)
     if isinstance(msg, bs.DieMessage):
         _hero_clear(self)
+        _hero_clear_tag(self)
         self._bst_whips = 0
         self._bst_whip_charges.clear()
         self._bst_whip_timers.clear()
@@ -8147,8 +8140,6 @@ def _qte_press(key: str, orig_name: str) -> Any:
         qte = getattr(self, '_bst_qte', None)
         if qte is not None and not qte.get('done', False):
             _qte_input(self, key)
-            return
-        if _hero_arena_on_input(self, key):
             return
         if key == 'jump':
             _hero_on_jump_press(self)
@@ -8634,6 +8625,9 @@ def _start_map_lock() -> None:
         pass
 
 
+_orig_spawn_player_spaz: Any = None
+
+
 # --------------------- Hero Arena: hero classes & skills --------------------
 
 _HERO_IDS = ('classic', 'chef', 't1000', 'frost', 'brute', 'wizard', 'sapper')
@@ -8655,9 +8649,10 @@ HERO_FAN_SPREAD_DEG = 18.0
 HERO_FAN_SPEED = 16.0
 HERO_FAN_LIFETIME = 2.6
 HERO_FAN_DAMAGE = 460.0
-HERO_SLAM_CD = 2.6
-HERO_SLAM_MAX_TIME = 0.85
+HERO_SLAM_CD = 1.8
+HERO_SLAM_MAX_TIME = 0.60
 HERO_SLAM_RADIUS = 4.2
+HERO_SLAM_HIT_DIST = 3.2
 HERO_CHEF_STICK_TIME = 1.15
 HERO_CHEF_DRAG = 0.82
 HERO_BRUTE_THROW_MAX_TIME = 1.0
@@ -8868,8 +8863,15 @@ def _hero_apply(
     spaz: Spaz,
     hero_id: str | None,
     start_charge: float = 0.0,
+    live_swap: bool = False,
 ) -> None:
-    if _hero_id(spaz) == 'sapper' and hero_id != 'sapper':
+    prev_hid = _hero_id(spaz)
+    prev_magic_cd = float(getattr(spaz, '_hero_magic_cd', 0.0))
+    prev_slam_cd = float(getattr(spaz, '_hero_slam_cd', 0.0))
+    prev_sapper_mines = getattr(spaz, '_hero_saved_mines', None)
+    if prev_hid == 'sapper' and hero_id != 'sapper':
+        prev_sapper_mines = int(getattr(spaz, 'land_mine_count', HERO_SAPPER_MAX_MINES))
+        spaz._hero_saved_mines = prev_sapper_mines  # type: ignore[attr-defined]
         try:
             spaz.set_land_mine_count(0)
         except Exception:
@@ -8879,9 +8881,9 @@ def _hero_apply(
         spaz._bsm_hero = None  # type: ignore[attr-defined]
         return
     spaz._bsm_hero = hero_id  # type: ignore[attr-defined]
-    spaz._hero_magic_cd = 0.0  # type: ignore[attr-defined]
+    spaz._hero_magic_cd = prev_magic_cd if live_swap else 0.0  # type: ignore[attr-defined]
     spaz._hero_magic_cd_popup = -999.0  # type: ignore[attr-defined]
-    spaz._hero_slam_cd = 0.0  # type: ignore[attr-defined]
+    spaz._hero_slam_cd = prev_slam_cd if live_swap else 0.0  # type: ignore[attr-defined]
     spaz._hero_slam_active = False  # type: ignore[attr-defined]
     spaz._hero_slam_timer = None  # type: ignore[attr-defined]
     spaz._hero_jump_t = -999.0  # type: ignore[attr-defined]
@@ -8903,7 +8905,11 @@ def _hero_apply(
     elif btype == 'land_mine':
         spaz.bomb_type = 'normal'
         spaz.bomb_type_default = 'normal'
-        spaz.set_land_mine_count(HERO_SAPPER_MAX_MINES)
+        if live_swap and prev_sapper_mines is not None:
+            mines = max(0, min(HERO_SAPPER_MAX_MINES, int(prev_sapper_mines)))
+        else:
+            mines = HERO_SAPPER_MAX_MINES
+        spaz.set_land_mine_count(mines)
         act = bs.getactivity(doraise=False)
         spaz._hero_mine_act = (  # type: ignore[attr-defined]
             weakref.ref(act) if act is not None else None
@@ -9217,16 +9223,14 @@ def _hero_chef_stick(spaz: Spaz, victim_node: bs.Node, charge: float) -> None:
             state['tick'] += 1
             vp = victim_node.position_center
             target_pos = (vp[0], vp[1] + 0.34, vp[2])
-            try:
-                mnode.position = target_pos
-            except Exception:
-                mp = mnode.position
-                vv = victim_node.velocity
-                mnode.velocity = (
-                    (target_pos[0] - mp[0]) * 18.0 + vv[0],
-                    (target_pos[1] - mp[1]) * 18.0 + vv[1],
-                    (target_pos[2] - mp[2]) * 18.0 + vv[2],
-                )
+            # Use pure velocity steering instead of overwriting ODE node.position directly.
+            mp = mnode.position
+            vv = victim_node.velocity
+            mnode.velocity = (
+                (target_pos[0] - mp[0]) * 20.0 + vv[0],
+                (target_pos[1] - mp[1]) * 20.0 + vv[1],
+                (target_pos[2] - mp[2]) * 20.0 + vv[2],
+            )
             vx, vy, vz = victim_node.velocity
             dvx = vx * (HERO_CHEF_DRAG - 1.0)
             dvz = vz * (HERO_CHEF_DRAG - 1.0)
@@ -9498,7 +9502,7 @@ def _hero_slam_land(spaz: Spaz, held: bs.Node) -> None:
         htype = held.getnodetype()
         hpos = held.position_center if htype == 'spaz' else held.position
         hdist = math.sqrt(sum((hpos[k] - lpos[k]) ** 2 for k in range(3)))
-        if hdist <= 2.6:
+        if hdist <= HERO_SLAM_HIT_DIST:
             if htype == 'spaz':
                 hsp = held.getdelegate(Spaz)
                 if hsp is not None and hsp.is_alive() and _is_enemy(spaz, hsp):
@@ -9646,9 +9650,9 @@ def _hero_try_air_slam(spaz: Spaz) -> bool:
     ground_y = float(getattr(spaz, '_hero_ground_y', pos[1]))
     vel_y = float(node.velocity[1])
     airborne = (
-        (now - jump_t <= 0.9)
-        or (vel_y > 0.8)
-        or ((pos[1] - ground_y) > 0.35)
+        (now - jump_t <= 1.2)
+        or (vel_y > 0.5)
+        or ((pos[1] - ground_y) > 0.22)
     )
     if not airborne:
         return False
@@ -9657,13 +9661,14 @@ def _hero_try_air_slam(spaz: Spaz) -> bool:
     spaz._hero_slam_cd = now + HERO_SLAM_CD  # type: ignore[attr-defined]
     target_ground = (
         ground_y
-        if (now - jump_t <= 1.5 and ground_y <= pos[1])
+        if (now - jump_t <= 1.8 and ground_y <= pos[1])
         else pos[1] - 0.5
     )
     fwd = _aim_dir(spaz)
-    _hero_push(node, pos, (fwd[0] * 0.22, -1.0, fwd[2] * 0.22), 1200.0, 220.0)
-    _hero_push(held, held.position, (0.0, -1.0, 0.0), 600.0, 140.0)
-    _snd('swip', 0.85, pos)
+    # Drive downward with pure velocity impulse (magnitude=0) so Ballistica
+    # does not knock Brute out or rip hold_node from his hands mid-dive.
+    _hero_push(node, pos, (fwd[0] * 0.18, -1.0, fwd[2] * 0.18), 0.0, 150.0)
+    _snd('swip', 0.90, pos)
     _ring(pos, (1.0, 0.74, 0.24), 1.6, 0.18, owner=node, peak_opacity=0.45)
 
     act = bs.getactivity(doraise=False)
@@ -9697,7 +9702,7 @@ def _hero_try_air_slam(spaz: Spaz) -> bool:
             ):
                 _abort()
                 return
-            if not held or spaz.node.hold_node != held:
+            if not held:
                 _abort()
                 return
             if held.getnodetype() == 'spaz':
@@ -9722,10 +9727,10 @@ def _hero_try_air_slam(spaz: Spaz) -> bool:
             landed = (
                 state['t'] >= HERO_SLAM_MAX_TIME
                 or (
-                    state['t'] >= 0.09
+                    state['t'] >= 0.06
                     and (
-                        (abs(vy) < 1.6 and dy >= -0.04)
-                        or cur_pos[1] <= target_ground + 0.18
+                        (abs(vy) < 1.8 and dy >= -0.02)
+                        or cur_pos[1] <= target_ground + 0.22
                     )
                 )
             )
@@ -9733,7 +9738,7 @@ def _hero_try_air_slam(spaz: Spaz) -> bool:
                 _abort()
                 _hero_slam_land(spaz, held)
                 return
-            _hero_push(spaz.node, cur_pos, (0.0, -1.0, 0.0), 420.0, 68.0)
+            _hero_push(spaz.node, cur_pos, (0.0, -1.0, 0.0), 0.0, 68.0)
         except Exception:
             _abort()
 
@@ -9868,7 +9873,28 @@ def _hero_magic_cleanup(bomb: Bomb) -> None:
         state['dead'] = True
 
 
-def _hero_magic_pop(bomb: Bomb, at: Sequence[float] | None = None) -> None:
+def _hero_safe_die(bomb: Bomb, defer: bool = False) -> None:
+    def _die() -> None:
+        try:
+            if bomb.node:
+                bomb.handlemessage(bs.DieMessage())
+        except Exception:
+            pass
+
+    if defer:
+        try:
+            bs.pushcall(_die)
+        except Exception:
+            _die()
+    else:
+        _die()
+
+
+def _hero_magic_pop(
+    bomb: Bomb,
+    at: Sequence[float] | None = None,
+    defer_die: bool = False,
+) -> None:
     if getattr(bomb, '_exploded', False):
         return
     bomb._exploded = True  # pylint: disable=protected-access
@@ -9897,19 +9923,20 @@ def _hero_magic_pop(bomb: Bomb, at: Sequence[float] | None = None) -> None:
         chunk_type='spark',
     )
     _snd('bsm_shell_hit', 0.80, pos)
-    bomb.handlemessage(bs.DieMessage())
+    _hero_safe_die(bomb, defer=defer_die)
 
 
 def _hero_magic_hit_enemy(
     bomb: Bomb,
     victim_node: bs.Node,
     hit_pos: Sequence[float],
+    in_collision: bool = False,
 ) -> None:
     if getattr(bomb, '_exploded', False) or not victim_node:
         return
     state = getattr(bomb, '_bst_magic_state', None)
     if state is None:
-        _hero_magic_pop(bomb, hit_pos)
+        _hero_magic_pop(bomb, hit_pos, defer_die=in_collision)
         return
     victim = victim_node.getdelegate(Spaz)
     owner_node = state.get('owner')
@@ -9945,80 +9972,108 @@ def _hero_magic_hit_enemy(
             )
             _snd('bsm_shield_parry', 0.85, hit_pos)
             _popup_text('БЛОК!', victim_node.position, (0.38, 0.92, 1.0))
-            bomb.handlemessage(bs.DieMessage())
+            _hero_safe_die(bomb, defer=in_collision)
             return
 
         if owner_node and owner_spaz is not None and owner_spaz.is_alive():
-            pos_a = tuple(owner_node.position)
-            pos_b = tuple(victim_node.position)
-            dx = pos_b[0] - pos_a[0]
-            dz = pos_b[2] - pos_a[2]
-            yaw_a = math.degrees(math.atan2(dx, dz))
-            yaw_b = math.degrees(math.atan2(-dx, -dz))
-            try:
-                if owner_node.hold_node == victim_node:
-                    owner_node.hold_node = None
-                if victim_node.hold_node == owner_node:
-                    victim_node.hold_node = None
-            except Exception:
-                pass
-            try:
-                owner_spaz.handlemessage(
-                    bs.StandMessage((pos_b[0], pos_b[1] + 0.15, pos_b[2]), yaw_a)
-                )
-                victim.handlemessage(
-                    bs.StandMessage((pos_a[0], pos_a[1] + 0.15, pos_a[2]), yaw_b)
-                )
-            except Exception:
-                pass
-            swap_col = (0.30, 0.92, 0.92)
-            wiz_col = (0.64, 0.34, 0.98)
-            for spos, scol in ((pos_a, wiz_col), (pos_b, swap_col)):
-                _flash(
-                    (spos[0], spos[1] + 0.6, spos[2]),
-                    scol,
-                    0.62,
-                    0.95,
-                    0.90,
-                    0.22,
-                )
-                _dark_ring(
-                    spos,
-                    tuple(c * 0.42 for c in scol),
-                    2.6,
-                    0.28,
-                    peak_opacity=0.60,
-                )
-                _ring(spos, scol, 2.3, 0.24, peak_opacity=0.48)
-                bs.emitfx(
-                    position=(spos[0], spos[1] + 0.5, spos[2]),
-                    velocity=(0.0, 3.0, 0.0),
-                    count=18,
-                    scale=0.68,
-                    spread=0.45,
-                    chunk_type='spark',
-                )
-            _snd('swip2', 0.95, pos_a)
-            _snd('bsm_shell_hit', 0.80, pos_b)
-            _popup_text('ОБМЕН!', pos_b, (0.38, 0.92, 1.0), big=True)
             zap_dmg = min(420.0, 220.0 + 0.08 * float(state.get('charge', 0.0)))
-            victim_node.handlemessage(
-                bs.HitMessage(
-                    pos=victim_node.position_center,
-                    source_player=bs.existing(source),
-                    force_direction=(0.0, 0.2, 0.0),
-                    flat_damage=zap_dmg,
-                    hit_type='explosion',
-                    hit_subtype='hero_swap',
-                )
-            )
+            own_ref = weakref.ref(owner_spaz)
+            vic_ref = weakref.ref(victim)
+
+            def _do_swap() -> None:
+                o_sp = own_ref()
+                v_sp = vic_ref()
+                if (
+                    o_sp is None
+                    or v_sp is None
+                    or not o_sp.node
+                    or not v_sp.node
+                    or not o_sp.is_alive()
+                    or not v_sp.is_alive()
+                ):
+                    return
+                o_node = o_sp.node
+                v_node = v_sp.node
+                pos_a = tuple(o_node.position)
+                pos_b = tuple(v_node.position)
+                dx = pos_b[0] - pos_a[0]
+                dz = pos_b[2] - pos_a[2]
+                yaw_a = math.degrees(math.atan2(dx, dz))
+                yaw_b = math.degrees(math.atan2(-dx, -dz))
+                try:
+                    if o_node.hold_node == v_node:
+                        o_node.hold_node = None
+                    if v_node.hold_node == o_node:
+                        v_node.hold_node = None
+                except Exception:
+                    pass
+                try:
+                    o_sp.handlemessage(
+                        bs.StandMessage((pos_b[0], pos_b[1] + 0.15, pos_b[2]), yaw_a)
+                    )
+                    v_sp.handlemessage(
+                        bs.StandMessage((pos_a[0], pos_a[1] + 0.15, pos_a[2]), yaw_b)
+                    )
+                except Exception:
+                    pass
+                swap_col = (0.30, 0.92, 0.92)
+                wiz_col = (0.64, 0.34, 0.98)
+                for spos, scol in ((pos_a, wiz_col), (pos_b, swap_col)):
+                    _flash(
+                        (spos[0], spos[1] + 0.6, spos[2]),
+                        scol,
+                        0.62,
+                        0.95,
+                        0.90,
+                        0.22,
+                    )
+                    _dark_ring(
+                        spos,
+                        tuple(c * 0.42 for c in scol),
+                        2.6,
+                        0.28,
+                        peak_opacity=0.60,
+                    )
+                    _ring(spos, scol, 2.3, 0.24, peak_opacity=0.48)
+                    bs.emitfx(
+                        position=(spos[0], spos[1] + 0.5, spos[2]),
+                        velocity=(0.0, 3.0, 0.0),
+                        count=18,
+                        scale=0.68,
+                        spread=0.45,
+                        chunk_type='spark',
+                    )
+                _snd('swip2', 0.95, pos_a)
+                _snd('bsm_shell_hit', 0.80, pos_b)
+                _popup_text('ОБМЕН!', pos_b, (0.38, 0.92, 1.0), big=True)
+                try:
+                    v_node.handlemessage(
+                        bs.HitMessage(
+                            pos=v_node.position_center,
+                            source_player=bs.existing(source),
+                            force_direction=(0.0, 0.2, 0.0),
+                            flat_damage=zap_dmg,
+                            hit_type='explosion',
+                            hit_subtype='hero_swap',
+                        )
+                    )
+                except Exception:
+                    pass
+
+            if in_collision:
+                try:
+                    bs.pushcall(_do_swap)
+                except Exception:
+                    _do_swap()
+            else:
+                _do_swap()
         else:
             expl = bs.newnode(
                 'explosion',
                 attrs={'position': hit_pos, 'radius': 0.5, 'color': (0.30, 0.92, 0.92)},
             )
             bs.timer(0.75, bs.CallStrict(_safe_del, expl))
-        bomb.handlemessage(bs.DieMessage())
+        _hero_safe_die(bomb, defer=in_collision)
         return
 
     heading = state.get('heading', (1.0, 0.0, 0.0))
@@ -10045,7 +10100,7 @@ def _hero_magic_hit_enemy(
             hit_subtype='hero_magic',
         )
     )
-    _hero_magic_pop(bomb, hit_pos)
+    _hero_magic_pop(bomb, hit_pos, defer_die=in_collision)
 
 
 def _hero_magic_bounce(
@@ -10067,6 +10122,8 @@ def _hero_magic_bounce(
         nvec, nlen = _norm([bpos[k] - cpos[k] for k in range(3)])
         if nlen > 1e-3:
             normal = nvec
+    if normal is not None and not all(math.isfinite(float(v)) for v in normal):
+        normal = None
     if normal is not None:
         dot = sum(heading[k] * normal[k] for k in range(3))
         if dot < 0.0:
@@ -10164,13 +10221,13 @@ def _hero_magic_handle_impact(bomb: Bomb) -> None:
             return
         if _hero_same_team(owner_spaz, state.get('owner_team'), victim):
             return
-        _hero_magic_hit_enemy(bomb, opposing, bomb.node.position)
+        _hero_magic_hit_enemy(bomb, opposing, bomb.node.position, in_collision=True)
         return
 
     if state['kind'] == 'spark':
         if _hero_magic_bounce(bomb, state, bomb.node.position, cpos):
             return
-    _hero_magic_pop(bomb, bomb.node.position)
+    _hero_magic_pop(bomb, bomb.node.position, defer_die=True)
 
 
 def _hero_spawn_magic_orb(
@@ -10438,35 +10495,41 @@ def _hero_cast_magic(spaz: Spaz) -> None:
     _snd('bsm_shell_fire', 0.82, node.position_center)
 
 
-# --------------------- Режим «Арена героев» (UI и матч) ---------------------
+# ------------ Выбор бойца поверх любых ванильных режимов ----------------
 
-_HERO_PICK_MOVE_CD = 0.22
-_HERO_PICK_ALL_READY_DELAY = 0.6
-_HERO_ROUND_OVER_DELAY = 2.8
-_HERO_PLAYER_RESPAWN_DELAY = 1.2
-_HERO_BOT_RESPAWN_DELAY = 1.5
-_HERO_POWERUP_FIRST_DELAY = 4.5
-_HERO_POWERUP_INTERVAL = 7.5
-_HERO_POWERUP_MAX = 3
+_HERO_CFG_ENABLED = 'bsm_heroes_enabled'
+_HERO_CFG_UNIVERSAL = 'bsm_heroes_universal'
+_HERO_CFG_PICKS = 'bsm_hero_picks'
+_HERO_AUTO_HIDE_SEC = 10.0
 
-# (название, скорость, интервал думанья, агрессия, шанс щита, кд бомб, кд магии)
-_HERO_BOT_CFG = (
-    (0.58, 0.22, 0.20, 0.00, 3.00, 2.60),
-    (0.78, 0.14, 0.38, 0.08, 2.10, 1.80),
-    (0.96, 0.09, 0.58, 0.22, 1.45, 1.25),
-)
+_heroes_enabled: bool = True
+_heroes_universal: bool = False
+_heroes_prefs_loaded: bool = False
+_hero_picks_map: dict[str, str] = {}
 
-_hero_pick_ui_state: dict[str, Any] = {
+_hero_btn_root: Any = None
+_hero_btn_widget: Any = None
+_hero_btn_vsize: tuple[float, float] | None = None
+_hero_btn_label_cache: tuple[str, tuple[float, float, float]] | None = None
+
+_hero_panel_open: bool = False
+_hero_panel_auto_close_at: float = 0.0
+_hero_panel_seen_acts: weakref.WeakSet[Any] = weakref.WeakSet()
+_hero_panel_target_key: str | None = None
+_hero_panel_rev: int = 0
+
+_hero_panel_state: dict[str, Any] = {
     'root': None,
     'vsize': None,
-    'game_ref': None,
+    'act_ref': None,
     'choices': None,
-    'target_ref': None,
     'rev': -1,
     'last_sec': -1,
     'show_switcher': False,
     'timer_txt': None,
     'tip_txt': None,
+    'heroes_btn': None,
+    'univ_btn': None,
     'switch_btn': None,
     'ready_btn': None,
     'card_frames': [],
@@ -10474,18 +10537,48 @@ _hero_pick_ui_state: dict[str, Any] = {
 }
 
 
+def _hero_load_prefs() -> None:
+    global _heroes_enabled, _heroes_universal, _heroes_prefs_loaded
+    if _heroes_prefs_loaded:
+        return
+    _heroes_prefs_loaded = True
+    try:
+        cfg = babase.app.config
+        _heroes_enabled = bool(cfg.get(_HERO_CFG_ENABLED, True))
+        _heroes_universal = bool(cfg.get(_HERO_CFG_UNIVERSAL, False))
+        raw = cfg.get(_HERO_CFG_PICKS, {})
+        if isinstance(raw, dict):
+            _hero_picks_map.clear()
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    _hero_picks_map[k] = v
+    except Exception:
+        _heroes_enabled = True
+        _heroes_universal = False
+
+
+def _hero_save_prefs() -> None:
+    try:
+        cfg = babase.app.config
+        cfg[_HERO_CFG_ENABLED] = bool(_heroes_enabled)
+        cfg[_HERO_CFG_UNIVERSAL] = bool(_heroes_universal)
+        cfg[_HERO_CFG_PICKS] = dict(_hero_picks_map)
+        cfg.commit()
+    except Exception:
+        pass
+
+
 def _hero_ui_push(fn: Any) -> None:
-    """Ставит обновление UI в контекст приложения (не в контекст сцены)."""
+    """Ставит обновление UI в контекст приложения."""
     try:
         babase.apptimer(0.0, fn)
     except Exception:
-        try:
-            babase.pushcall(fn)
-        except Exception:
-            pass
+        pass
 
 
-def _hero_rgb(val: Any, fallback: tuple[float, float, float]) -> tuple[float, float, float]:
+def _hero_rgb(
+    val: Any, fallback: tuple[float, float, float]
+) -> tuple[float, float, float]:
     try:
         r, g, b = float(val[0]), float(val[1]), float(val[2])
         return (
@@ -10497,44 +10590,19 @@ def _hero_rgb(val: Any, fallback: tuple[float, float, float]) -> tuple[float, fl
         return fallback
 
 
-def _hero_arena_spec(hero_id: str) -> dict[str, Any]:
+def _hero_ui_spec(hero_id: str) -> dict[str, Any]:
     if hero_id == _HERO_RANDOM_ID:
-        return _HERO_RANDOM_SPEC if isinstance(_HERO_RANDOM_SPEC, dict) else {
-            'id': _HERO_RANDOM_ID,
-            'name': 'Случайно',
-            'short_tag': '???',
-            'tip': 'Случайный боец на этот раунд.',
-            'appearance': 'Spaz',
-            'color': (0.72, 0.44, 0.14),
-            'highlight': (1.0, 0.85, 0.30),
-        }
-    try:
-        spec = _hero_spec(hero_id)
-        if isinstance(spec, dict):
-            return spec
-    except Exception:
-        pass
-    try:
-        spec = _hero_spec('classic')
-        if isinstance(spec, dict):
-            return spec
-    except Exception:
-        pass
-    return {
-        'id': hero_id,
-        'name': str(hero_id),
-        'short_tag': '',
-        'tip': '',
-        'appearance': 'Spaz',
-        'color': (0.55, 0.62, 0.72),
-        'highlight': (1.0, 1.0, 1.0),
-    }
+        return _HERO_RANDOM_SPEC
+    spec = _hero_spec(hero_id)
+    if isinstance(spec, dict):
+        return spec
+    return _HERO_CLASSES['classic']
 
 
-def _hero_arena_char(spec: dict[str, Any]) -> str:
+def _hero_appearance(spec: dict[str, Any]) -> str:
     char = str(spec.get('appearance') or spec.get('character') or 'Spaz')
     try:
-        classic = bs.app.classic
+        classic = getattr(babase.app, 'classic', None)
         if classic is not None and char in classic.spaz_appearances:
             return char
         if classic is not None and 'Spaz' in classic.spaz_appearances:
@@ -10544,1396 +10612,297 @@ def _hero_arena_char(spec: dict[str, Any]) -> str:
     return 'Spaz'
 
 
-def _hero_arena_name(spec: dict[str, Any], hero_id: str) -> str:
-    if hero_id == _HERO_RANDOM_ID:
-        return str(spec.get('name') or 'Случайный')
-    return str(spec.get('name') or hero_id)
-
-
-def _hero_arena_tip_line(spec: dict[str, Any], hero_id: str) -> str:
-    name = _hero_arena_name(spec, hero_id)
+def _hero_tip_line(hero_id: str) -> str:
+    spec = _hero_ui_spec(hero_id)
+    name = str(spec.get('name') or hero_id)
     tag = str(spec.get('short_tag') or '').strip()
     tip = str(spec.get('tip') or '').strip()
     head = f'{name} ({tag})' if tag else name
     return f'{head}: {tip}' if tip else head
 
 
-def _hero_attach_label(spaz: Spaz, text: str, color: Sequence[float],
-                       scale: float = 0.015, y_offset: float = 1.55) -> None:
+def _hero_choices() -> list[str]:
+    roster = _hero_roster(_heroes_universal)
+    if _HERO_RANDOM_ID not in roster:
+        roster.append(_HERO_RANDOM_ID)
+    return roster
+
+
+def _hero_player_key(player: Any) -> str:
+    try:
+        nm = str(player.getname() or '').strip()
+        if nm:
+            return nm
+    except Exception:
+        pass
+    try:
+        pid = getattr(player, 'id', None)
+        if pid is not None:
+            return f'p:{pid}'
+    except Exception:
+        pass
+    return 'default'
+
+
+def _hero_get_pick(player: Any) -> str:
+    _hero_load_prefs()
+    pick = _hero_picks_map.get(_hero_player_key(player), 'classic')
+    if pick == _HERO_RANDOM_ID:
+        return pick
+    if pick not in _hero_roster(_heroes_universal):
+        return 'classic'
+    return pick
+
+
+def _hero_resolve_pick(player: Any) -> str:
+    pick = _hero_get_pick(player)
+    if pick == _HERO_RANDOM_ID:
+        return random.choice(_hero_roster(_heroes_universal))
+    return pick
+
+
+def _hero_attach_tag(spaz: Spaz, hero_id: str) -> None:
     node = spaz.node
     if not node:
         return
-    label = getattr(spaz, '_hero_arena_label', None)
-    rgb = (float(color[0]), float(color[1]), float(color[2]))
+    spec = _hero_ui_spec(hero_id)
+    tag = str(spec.get('short_tag') or '').strip()
+    if not tag:
+        return
+    col = _bright(_hero_rgb(spec.get('highlight'), (1.0, 0.92, 0.55)), 1.0)
+    label = getattr(spaz, '_hero_tag_label', None)
     if label:
         try:
-            label.text = text
-            label.color = (rgb[0], rgb[1], rgb[2], 1.0)
-            label.scale = scale
+            label.text = tag
+            label.color = (col[0], col[1], col[2], 1.0)
             return
         except Exception:
             pass
-    mnode = bs.newnode(
-        'math',
-        owner=node,
-        attrs={'input1': (0.0, y_offset, 0.0), 'operation': 'add'},
-    )
-    node.connectattr('torso_position', mnode, 'input2')
-    label = bs.newnode(
-        'text',
-        owner=node,
-        attrs={
-            'text': text,
-            'in_world': True,
-            'h_align': 'center',
-            'v_align': 'center',
-            'flatness': 1.0,
-            'shadow': 1.0,
-            'color': (rgb[0], rgb[1], rgb[2], 1.0),
-            'scale': scale,
-        },
-    )
-    mnode.connectattr('output', label, 'position')
-    spaz._hero_arena_label = label  # type: ignore[attr-defined]
-
-
-def _hero_clear_safe(spaz: Any) -> None:
-    if spaz is None:
-        return
     try:
-        _hero_clear(spaz)
+        mnode = bs.newnode(
+            'math',
+            owner=node,
+            attrs={'input1': (0.0, 1.48, 0.0), 'operation': 'add'},
+        )
+        node.connectattr('torso_position', mnode, 'input2')
+        label = bs.newnode(
+            'text',
+            owner=node,
+            attrs={
+                'text': tag,
+                'in_world': True,
+                'h_align': 'center',
+                'v_align': 'center',
+                'flatness': 1.0,
+                'shadow': 1.0,
+                'color': (col[0], col[1], col[2], 1.0),
+                'scale': 0.0115,
+            },
+        )
+        mnode.connectattr('output', label, 'position')
+        spaz._hero_tag_label = label  # type: ignore[attr-defined]
     except Exception:
         pass
-    label = getattr(spaz, '_hero_arena_label', None)
+
+
+def _hero_clear_tag(spaz: Any) -> None:
+    label = getattr(spaz, '_hero_tag_label', None)
     if label:
         _safe_del(label)
         try:
-            spaz._hero_arena_label = None
+            spaz._hero_tag_label = None
         except Exception:
             pass
 
 
-def _hero_map_point_list(game_map: Any, prefixes: tuple[str, ...]) -> list[tuple[float, float, float]]:
-    out: list[tuple[float, float, float]] = []
-    defs = getattr(game_map, 'defs', None)
-    if defs is None:
-        return out
-    points = getattr(defs, 'points', None) or {}
-    for key, val in sorted(points.items()):
-        if any(key.startswith(pref) for pref in prefixes):
-            try:
-                out.append((float(val[0]), float(val[1]), float(val[2])))
-            except Exception:
-                pass
-    boxes = getattr(defs, 'boxes', None) or {}
-    for key, val in sorted(boxes.items()):
-        if any(key.startswith(pref) for pref in prefixes):
-            try:
-                out.append((float(val[0]), float(val[1]), float(val[2])))
-            except Exception:
-                pass
+def _hero_activity_supports_heroes(act: Any) -> bool:
+    if act is None:
+        return False
+    if act.__class__.__name__ == 'MainMenuActivity':
+        return False
+    if isinstance(act, BallGame):
+        return False
+    if getattr(act, '_game_over', False):
+        return False
+    if getattr(act, 'globalsnode', None) is None:
+        return False
+    try:
+        if getattr(act, 'has_ended', lambda: False)():
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _bsm_no_slowmo_active(act: Any = None) -> bool:
+    if act is None:
+        act = bs.getactivity(doraise=False)
+    if act is None:
+        return False
+    if getattr(act, '_bsm_no_slowmo', False):
+        return True
+    _hero_load_prefs()
+    return _heroes_enabled and not isinstance(act, BallGame)
+
+
+def _hero_local_players(act: Any) -> list[Any]:
+    out: list[Any] = []
+    players = getattr(act, 'players', None) or ()
+    for p in players:
+        try:
+            sp = p.sessionplayer
+            if not sp or not sp.exists():
+                continue
+            if not getattr(sp, 'in_game', True):
+                continue
+            dev = sp.inputdevice
+            if dev is None:
+                continue
+            if getattr(dev, 'is_remote_control', False):
+                continue
+            if int(getattr(dev, 'client_id', -1)) != -1:
+                continue
+            out.append(p)
+        except Exception:
+            continue
     return out
 
 
-class _HeroArenaPlayer(bs.Player['_HeroArenaTeam']):
-    """Игрок в режиме «Арена героев»."""
-
-    def __init__(self) -> None:
-        self.lives = 0
-        self.pick_idx = 0
-        self.pick_id = 'classic'
-        self.round_hero_id = 'classic'
-        self.ready = False
-        self.last_move_time = -10.0
-        self.stick_neutral = True
-        self.slot: tuple[float, float, float] | None = None
-        self.in_round = False
-        self.respawn_timer: bs.Timer | None = None
-        self.replacing = False
+def _hero_pick_target(act: Any) -> Any:
+    global _hero_panel_target_key
+    locals_list = _hero_local_players(act)
+    if not locals_list:
+        _hero_panel_target_key = None
+        return None
+    if _hero_panel_target_key is not None:
+        for p in locals_list:
+            if _hero_player_key(p) == _hero_panel_target_key:
+                return p
+    chosen = locals_list[0]
+    _hero_panel_target_key = _hero_player_key(chosen)
+    return chosen
 
 
-class _HeroArenaTeam(bs.Team[_HeroArenaPlayer]):
-    """Команда в режиме «Арена героев»."""
+def _patched_spawn_player_spaz(
+    self: Any,
+    player: Any,
+    position: Sequence[float] = (0, 0, 0),
+    angle: float | None = None,
+) -> PlayerSpaz:
+    _hero_load_prefs()
+    use_hero = _heroes_enabled and _hero_activity_supports_heroes(self)
+    if not use_hero:
+        return _orig_spawn_player_spaz(self, player, position, angle)
 
-    def __init__(self) -> None:
-        self.score = 0
-
-
-class _HeroArenaBot(Spaz):
-    """Бот с выбранным героем для раунда «Арены героев»."""
-
-    def __init__(
-        self,
-        game: HeroArenaGame,
-        level: int,
-        name: str,
-        hero_id: str,
-        home: Sequence[float],
-        lives: int,
-        team: _HeroArenaTeam | None = None,
-        is_ffa: bool = True,
-        start_charge: float = 0.0,
-        start_invincible: bool = False,
-    ) -> None:
-        spec = _hero_arena_spec(hero_id)
-        char = _hero_arena_char(spec)
-        hcol = _hero_rgb(spec.get('color'), (0.75, 0.45, 0.30))
-        hhi = _hero_rgb(spec.get('highlight'), (1.0, 0.90, 0.55))
-        if not is_ffa and team is not None:
-            color = _hero_rgb(team.color, hcol)
-            highlight = hcol
-        else:
-            color = hcol
-            highlight = hhi
-        super().__init__(
-            color=color,
-            highlight=highlight,
-            character=char,
-            start_invincible=start_invincible,
-            can_accept_powerups=True,
-        )
-        self._game_ref = weakref.ref(game)
-        self._team_ref = team
-        self.bsm_team = object() if (is_ffa or team is None) else team
-        self.bsm_is_ffa = is_ffa
-        self.bsm_level = max(0, min(len(_HERO_BOT_CFG) - 1, int(level)))
-        self.bsm_name = name
-        self.hero_id = hero_id
-        self.bsm_home = (float(home[0]), float(home[1]), float(home[2]))
-        self.bsm_start_charge = float(start_charge)
-        self.lives = int(lives)
-        self.bsm_out = False
-        self.bsm_respawn_timer: bs.Timer | None = None
-        self._cfg = _HERO_BOT_CFG[self.bsm_level]
-        self._next_bomb = bs.time() + random.uniform(0.6, self._cfg[4])
-        self._next_magic = bs.time() + random.uniform(0.5, self._cfg[5] * 0.7)
-        self._next_punch = bs.time() + 0.2
-        self._strafe_sign = 1.0 if random.random() < 0.5 else -1.0
-        self._strafe_until = bs.time() + random.uniform(0.8, 1.8)
-        self._retreat_until = 0.0
-        if self.node:
-            self.node.name = name
-            self.node.name_color = _bright(color, 1.0)
-        self.handlemessage(
-            bs.StandMessage(self.bsm_home, random.uniform(0.0, 360.0))
-        )
+    resolved = _hero_resolve_pick(player)
+    spec = _hero_ui_spec(resolved)
+    orig_char = getattr(player, 'character', 'Spaz')
+    orig_cloud = getattr(player, 'cloud_spaz_def', None)
+    swapped = False
+    if resolved != _HERO_UNIVERSAL_ID:
         try:
-            _hero_apply(self, hero_id, start_charge=self.bsm_start_charge)
+            target_char = _hero_appearance(spec)
+            if target_char != orig_char or orig_cloud is not None:
+                player.character = target_char
+                player.cloud_spaz_def = None
+                swapped = True
         except Exception:
-            logging.exception('BSM: _hero_apply failed for bot %s', hero_id)
-        self._refresh_label(game._lives_per_round)
-        self._think_timer: bs.Timer | None = bs.Timer(
-            self._cfg[1], _wcall(_HeroArenaBot._think, self), repeat=True
-        )
+            swapped = False
+    try:
+        spaz = _orig_spawn_player_spaz(self, player, position, angle)
+    finally:
+        if swapped:
+            try:
+                player.character = orig_char
+                player.cloud_spaz_def = orig_cloud
+            except Exception:
+                pass
+    try:
+        if spaz is not None and spaz.node:
+            spaz._hero_spawn_char = (  # type: ignore[attr-defined]
+                _hero_appearance(spec) if swapped else orig_char
+            )
+            _hero_apply(spaz, resolved)
+            _hero_attach_tag(spaz, resolved)
+    except Exception:
+        logging.exception('BSM: failed to apply hero %s on spawn', resolved)
+    return spaz
 
-    def _refresh_label(self, max_lives: int) -> None:
-        spec = _hero_arena_spec(self.hero_id)
-        tag = str(spec.get('short_tag') or '').strip()
-        if max_lives > 1:
-            hearts = _hearts(self.lives)
-            txt = f'{hearts}\n{tag}' if (tag and hearts) else (hearts or tag)
-            col = (1.0, 0.36, 0.36)
-        else:
-            txt = tag
-            col = _bright(_hero_rgb(spec.get('highlight'), (1.0, 0.9, 0.5)), 1.0)
-        if txt:
-            _hero_attach_label(self, txt, col, scale=0.013, y_offset=1.52)
 
-    def _stop_ai(self) -> None:
-        self._think_timer = None
-        try:
-            self.on_move_left_right(0.0)
-            self.on_move_up_down(0.0)
-        except Exception:
-            pass
-
-    def handlemessage(self, msg: Any) -> Any:
-        if isinstance(msg, bs.DieMessage) and self.is_alive():
-            self._stop_ai()
-            if msg.immediate:
-                _hero_clear_safe(self)
-                return super().handlemessage(msg)
-            result = super().handlemessage(msg)
-            _hero_clear_safe(self)
-            game = self._game_ref()
-            if game is not None and not game.expired and not self.bsm_out:
-                game.bsm_bot_down(self)
-            return result
-        return super().handlemessage(msg)
-
-    def _move(self, vec: Sequence[float], speed: float) -> None:
-        if not self.node:
-            return
-        self.on_move_left_right(float(vec[0]) * speed)
-        self.on_move_up_down(-float(vec[2]) * speed)
-
-    def _swing(self) -> None:
-        if self.node and self.is_alive():
-            self.on_punch_press()
-            bs.timer(0.09, _wcall(Spaz.on_punch_release, self))
-
-    def _toss_bomb(self) -> None:
-        if not self.node or not self.is_alive():
-            return
-        self.on_bomb_press()
-        bs.timer(0.06, _wcall(Spaz.on_bomb_release, self))
-        if self.hero_id != 'sapper':
-            bs.timer(0.18, _wcall(self._release_held_bomb, self))
-
-    def _release_held_bomb(self) -> None:
-        if self.node and self.is_alive() and self.node.hold_node:
-            self.on_bomb_press()
-            bs.timer(0.05, _wcall(Spaz.on_bomb_release, self))
-
-    def _try_parry(self, now: float) -> bool:
-        if self._cfg[3] <= 0.0:
-            return False
-        if not self.node or self.frozen or self.node.knockout > 0.0:
-            return False
-        if not hasattr(self, '_ab_active') or getattr(self, '_ab_active', False):
-            return False
-        if now < float(getattr(self, '_ab_ready_time', 0.0)):
-            return False
-        if random.random() >= self._cfg[3]:
-            return False
-        try:
-            _activate_shield(self)
-            return True
-        except Exception:
-            return False
-
-    def _nearest_enemy(self) -> tuple[bs.Node | None, float]:
-        pos = self.node.position
-        best: bs.Node | None = None
-        best_d = 9999.0
-        for n in _live_fighters():
-            if n == self.node:
-                continue
-            other = n.getdelegate(Spaz)
-            if other is None or not _is_enemy(self, other):
-                continue
-            d = math.dist(n.position, pos)
-            if d < best_d:
-                best = n
-                best_d = d
-        return best, best_d
-
-    def _danger_bomb(self) -> tuple[bs.Node | None, float]:
-        pos = self.node.position
-        best: bs.Node | None = None
-        best_d = 9999.0
-        for n in bs.getnodes():
-            if not n or n.getnodetype() != 'bomb':
-                continue
-            bomb = n.getdelegate(Bomb)
-            if bomb is None or getattr(bomb, '_exploded', False):
-                continue
-            if bomb.owner == self.node:
-                continue
-            d = math.dist(n.position, pos)
-            if d < best_d:
-                best = n
-                best_d = d
-        return best, best_d
-
-    def _think(self) -> None:
-        game = self._game_ref()
-        node = self.node
-        if (game is None or game.expired or game._phase != 'fight'
-                or not node or not self.is_alive() or self.frozen):
-            return
-        if node.knockout > 0.0:
-            return
-        now = bs.time()
-        pos = node.position
-        speed = self._cfg[0]
-
-        danger, d_dist = self._danger_bomb()
-        if danger is not None and d_dist < 3.0:
-            if d_dist < 2.2 and self._try_parry(now):
+def _hero_apply_live_to_player(act: Any, player: Any, hero_id: str) -> None:
+    try:
+        with act.context:
+            spaz = getattr(player, 'actor', None)
+            if not isinstance(spaz, Spaz) or not spaz.node or not spaz.is_alive():
                 return
-            away, _ = _norm((pos[0] - danger.position[0], 0.0,
-                             pos[2] - danger.position[2]))
-            self._move(away, speed)
-            if d_dist < 1.8 and random.random() < 0.25:
-                self.on_jump_press()
-                bs.timer(0.08, _wcall(Spaz.on_jump_release, self))
-            return
-
-        foe, dist = self._nearest_enemy()
-        if foe is None:
-            self._move((0.0, 0.0, 0.0), 0.0)
-            return
-
-        to, _ = _norm((foe.position[0] - pos[0], 0.0,
-                       foe.position[2] - pos[2]))
-        if now > self._strafe_until:
-            self._strafe_sign = -self._strafe_sign
-            self._strafe_until = now + random.uniform(0.9, 2.0)
-        perp = (-to[2] * self._strafe_sign, 0.0, to[0] * self._strafe_sign)
-
-        hid = _hero_id(self) or self.hero_id
-        if now < self._retreat_until:
-            self._move((-to[0] + perp[0] * 0.4, 0.0,
-                        -to[2] + perp[2] * 0.4), speed)
-            return
-
-        if hid == 'wizard':
-            if dist < 3.2:
-                self._move((-to[0] * 0.8 + perp[0] * 0.5, 0.0,
-                            -to[2] * 0.8 + perp[2] * 0.5), speed)
-            elif dist > 6.8:
-                self._move(to, speed)
-            else:
-                self._move((to[0] * 0.25 + perp[0] * 0.75, 0.0,
-                            to[2] * 0.25 + perp[2] * 0.75), speed * 0.8)
-            if dist < 1.9 and now >= self._next_punch:
-                self._next_punch = now + random.uniform(0.45, 0.8)
-                self._swing()
-            elif 1.8 <= dist <= 11.5 and now >= self._next_magic:
-                self._move(to, 0.22)
-                self._next_magic = now + self._cfg[5] * random.uniform(0.85, 1.35)
-                try:
-                    _hero_cast_magic(self)
-                except Exception:
-                    pass
-            return
-
-        if dist < 2.2:
-            self._try_parry(now)
-            self._move(to, speed * 0.85)
-            if now >= self._next_punch:
-                self._next_punch = now + random.uniform(0.32, 0.65)
-                self._swing()
-            if hid == 'sapper' and now >= self._next_bomb:
-                self._next_bomb = now + self._cfg[4] * random.uniform(0.85, 1.3)
-                self._toss_bomb()
-                self._retreat_until = now + 0.75
-            return
-
-        if hid == 'sapper' and dist < 5.5 and now >= self._next_bomb:
-            self._move(to, speed * 0.5)
-            self._next_bomb = now + self._cfg[4] * random.uniform(0.85, 1.3)
-            self._toss_bomb()
-            self._retreat_until = now + 0.7
-            return
-
-        if hid == 'brute':
-            self._move(to, speed)
-            if 3.2 <= dist <= 7.8 and now >= self._next_bomb:
-                if random.random() < self._cfg[2] * 0.65:
-                    self._next_bomb = now + self._cfg[4] * random.uniform(1.0, 1.5)
-                    self._toss_bomb()
-            return
-
-        if 2.6 <= dist <= 7.5:
-            self._move((to[0] * 0.78 + perp[0] * 0.42, 0.0,
-                        to[2] * 0.78 + perp[2] * 0.42), speed)
-            if now >= self._next_bomb and random.random() < self._cfg[2]:
-                self._next_bomb = now + self._cfg[4] * random.uniform(0.85, 1.35)
-                self._toss_bomb()
-            return
-
-        self._move(to, speed)
-
-
-class HeroArenaGame(bs.TeamGameActivity[_HeroArenaPlayer, _HeroArenaTeam]):
-    """Короткие раунды на любой карте с выбором героя перед каждым раундом."""
-
-    name = 'Арена героев'
-    description = 'Короткие раунды на любой карте. Перед каждым раундом выбор бойца.'
-    allow_mid_activity_joins = False
-    _bsm_no_slowmo = True
-
-    _current: weakref.ref | None = None
-
-    @classmethod
-    def get_available_settings(
-        cls, sessiontype: type[bs.Session]
-    ) -> list[bs.Setting]:
-        return [
-            bs.IntSetting('Раунды до победы', default=3, min_value=1, max_value=9),
-            bs.IntSetting('Жизни за раунд', default=1, min_value=1, max_value=3),
-            bs.IntSetting('Время раунда', default=50, min_value=20, max_value=120,
-                          increment=10),
-            bs.IntSetting('Боты', default=2, min_value=0, max_value=8),
-            bs.IntChoiceSetting(
-                'Сложность ботов',
-                choices=[('Лёгкие', 0), ('Средние', 1), ('Сложные', 2)],
-                default=1,
-            ),
-            bs.IntChoiceSetting(
-                'Выбор героя (сек)',
-                choices=[('6', 6), ('8', 8), ('10', 10), ('12', 12)],
-                default=8,
-            ),
-            bs.IntChoiceSetting(
-                'Стартовый заряд',
-                choices=[('0%', 0), ('100%', 1000), ('300%', 3000)],
-                default=0,
-            ),
-            bs.BoolSetting('Универсал в выборе', default=False),
-            bs.BoolSetting('Поверапы', default=True),
-            bs.BoolSetting('Epic Mode', default=False),
-        ]
-
-    @classmethod
-    def supports_session_type(cls, sessiontype: type[bs.Session]) -> bool:
-        return issubclass(sessiontype, (bs.DualTeamSession, bs.FreeForAllSession))
-
-    @classmethod
-    def get_supported_maps(cls, sessiontype: type[bs.Session]) -> list[str]:
-        maps: list[str] = []
-        classic = getattr(bs.app, 'classic', None)
-        if classic is not None:
-            try:
-                for m in classic.getmaps('melee'):
-                    if m not in maps:
-                        maps.append(m)
-            except Exception:
-                pass
-        if not maps:
-            maps.append('Football Stadium')
-        try:
-            arena_name = _BallArena.name
-            if (classic is not None and arena_name in classic.maps
-                    and arena_name not in maps):
-                maps.append(arena_name)
-        except Exception:
-            pass
-        return maps
-
-    @classmethod
-    def current(cls) -> HeroArenaGame | None:
-        game = cls._current() if cls._current is not None else None
-        return None if game is None or game.expired else game
-
-    def __init__(self, settings: dict) -> None:
-        super().__init__(settings)
-        self._rounds_to_win = int(settings.get('Раунды до победы', 3))
-        self._lives_per_round = int(settings.get('Жизни за раунд', 1))
-        self._round_time = int(settings.get('Время раунда', 50))
-        self._bot_count = int(settings.get('Боты', 2))
-        self._bot_level = int(settings.get('Сложность ботов', 1))
-        self._pick_time = int(settings.get('Выбор героя (сек)', 8))
-        self._start_charge = float(settings.get('Стартовый заряд', 0))
-        self._include_universal = bool(settings.get('Универсал в выборе', False))
-        self._powerups_enabled = bool(settings.get('Поверапы', True))
-        self._epic = bool(settings.get('Epic Mode', False))
-        self._is_ffa = isinstance(self.session, bs.FreeForAllSession)
-        self.slow_motion = self._epic
-        self.default_music = (bs.MusicType.EPIC if self._epic
-                              else bs.MusicType.TO_THE_DEATH)
-        self._phase = 'pick'
-        self._round_num = 0
-        self._round_started_sides = 0
-        self._pick_end_time = 0.0
-        self._fight_end_time = 0.0
-        self._all_ready_fast = False
-        self._pick_ui_rev = 0
-        self._ui_target_ref: weakref.ref[_HeroArenaPlayer] | None = None
-        self._ended = False
-        self._bots: list[_HeroArenaBot] = []
-        self._pick_timer: bs.Timer | None = None
-        self._fight_timer: bs.Timer | None = None
-        self._powerup_timer: bs.Timer | None = None
-        self._next_phase_timer: bs.Timer | None = None
-        self._scoreboard = Scoreboard()
-        self._hud_info_node: bs.Node | None = None
-        self._hud_timer_node: bs.Node | None = None
-
-    def get_instance_description(self) -> str | Sequence:
-        return self.description
-
-    def get_instance_description_short(self) -> str | Sequence:
-        return f'до {self._rounds_to_win} побед'
-
-    def _picker_choices(self) -> list[str]:
-        choices: list[str] = []
-        try:
-            for hid in _hero_roster(self._include_universal):
-                if hid not in choices:
-                    choices.append(hid)
-        except Exception:
-            pass
-        if not choices:
-            choices.append('classic')
-        if _HERO_RANDOM_ID not in choices:
-            choices.append(_HERO_RANDOM_ID)
-        return choices
-
-    def _fight_roster(self) -> list[str]:
-        roster: list[str] = []
-        try:
-            for hid in _hero_roster(self._include_universal):
-                if hid != _HERO_RANDOM_ID and hid not in roster:
-                    roster.append(hid)
-        except Exception:
-            pass
-        return roster or ['classic']
-
-    def _ensure_hud(self) -> None:
-        if not self._hud_info_node:
-            self._hud_info_node = bs.newnode(
-                'text',
-                attrs={
-                    'text': '',
-                    'v_attach': 'top',
-                    'h_attach': 'center',
-                    'h_align': 'center',
-                    'v_align': 'top',
-                    'position': (0.0, -14.0),
-                    'scale': 0.95,
-                    'color': (0.95, 0.95, 0.98, 0.92),
-                    'shadow': 0.7,
-                    'flatness': 0.6,
-                },
-            )
-        if not self._hud_timer_node:
-            self._hud_timer_node = bs.newnode(
-                'text',
-                attrs={
-                    'text': '',
-                    'v_attach': 'top',
-                    'h_attach': 'center',
-                    'h_align': 'center',
-                    'v_align': 'top',
-                    'position': (0.0, -40.0),
-                    'scale': 1.25,
-                    'color': (1.0, 0.90, 0.40, 0.96),
-                    'shadow': 0.75,
-                    'flatness': 0.5,
-                },
-            )
-
-    def _set_hud(self, info: str, timer_text: str,
-                 timer_color: Sequence[float] = (1.0, 0.90, 0.40)) -> None:
-        self._ensure_hud()
-        if self._hud_info_node:
-            self._hud_info_node.text = info
-        if self._hud_timer_node:
-            self._hud_timer_node.text = timer_text
-            self._hud_timer_node.color = (
-                float(timer_color[0]),
-                float(timer_color[1]),
-                float(timer_color[2]),
-                1.0,
-            )
-
-    def _update_scoreboard(self) -> None:
-        for team in self.teams:
-            self._scoreboard.set_team_value(
-                team, team.score, self._rounds_to_win
-            )
-
-    def _is_flying_map(self) -> bool:
-        try:
-            if getattr(self.map, 'is_flying', False):
-                return True
-            if self.globalsnode and self.globalsnode.happy_thoughts_mode:
-                return True
-        except Exception:
-            pass
-        return False
-
-    def _offset_pos(self, base: Sequence[float], idx: int,
-                    radius: float = 0.85) -> tuple[float, float, float]:
-        if idx <= 0:
-            return (float(base[0]), float(base[1]), float(base[2]))
-        ang = idx * (2.0 * math.pi / 6.0)
-        ox = math.cos(ang) * radius
-        oz = math.sin(ang) * radius
-        if self._is_flying_map():
-            return (float(base[0]) + ox, float(base[1]) + abs(oz) * 0.45,
-                    float(base[2]))
-        return (float(base[0]) + ox, float(base[1]), float(base[2]) + oz)
-
-    def _spawn_pos_for_player(self, player: _HeroArenaPlayer,
-                              slot_idx: int) -> tuple[float, float, float]:
-        if not self._is_ffa:
-            try:
-                base = self.map.get_start_position(player.team.id)
-                same = [p for p in player.team.players if p.in_round]
-                idx = same.index(player) if player in same else 0
-                return self._offset_pos(base, idx, 0.9)
-            except Exception:
-                pass
-        pts = _hero_map_point_list(self.map, ('ffa_spawn', 'spawn'))
-        if pts:
-            return pts[slot_idx % len(pts)]
-        try:
-            base = self.map.get_ffa_start_position(self.players)
-            return self._offset_pos(base, slot_idx, 1.1)
-        except Exception:
-            return self._offset_pos((0.0, 1.0, 0.0), slot_idx, 1.2)
-
-    def _spawn_pos_for_bot(self, team: _HeroArenaTeam | None,
-                           slot_idx: int) -> tuple[float, float, float]:
-        if not self._is_ffa and team is not None:
-            try:
-                base = self.map.get_start_position(team.id)
-                return self._offset_pos(base, slot_idx + 1, 1.0)
-            except Exception:
-                pass
-        pts = _hero_map_point_list(self.map, ('ffa_spawn', 'spawn'))
-        if pts:
-            return pts[slot_idx % len(pts)]
-        try:
-            base = self.map.get_ffa_start_position(self.players)
-            return self._offset_pos(base, slot_idx, 1.2)
-        except Exception:
-            return self._offset_pos((0.0, 1.0, 0.0), slot_idx, 1.4)
-
-    def _clear_round_timers(self) -> None:
-        self._pick_timer = None
-        self._fight_timer = None
-        self._powerup_timer = None
-        self._next_phase_timer = None
-        for p in self.players:
-            p.respawn_timer = None
-        for bot in self._bots:
-            bot.bsm_respawn_timer = None
-            bot._stop_ai()
-
-    def _clear_round_entities(self) -> None:
-        for p in self.players:
-            p.respawn_timer = None
-            actor = p.actor
-            if isinstance(actor, Spaz):
-                p.replacing = True
-                _hero_clear_safe(actor)
-                try:
-                    actor.handlemessage(bs.DieMessage(immediate=True))
-                except Exception:
-                    pass
-                p.replacing = False
-            p.actor = None
-        for bot in list(self._bots):
-            bot.bsm_respawn_timer = None
-            bot._stop_ai()
-            bot.bsm_out = True
-            _hero_clear_safe(bot)
-            try:
-                bot.handlemessage(bs.DieMessage(immediate=True))
-            except Exception:
-                pass
-        self._bots.clear()
-        try:
-            from bascenev1lib.actor.powerupbox import PowerupBox
-        except Exception:
-            PowerupBox = None  # type: ignore[assignment]
-        for node in list(bs.getnodes()):
-            if not node:
-                continue
-            try:
-                ntype = node.getnodetype()
-                if ntype == 'bomb':
-                    bomb = node.getdelegate(Bomb)
-                    if bomb is not None:
-                        bomb.handlemessage(bs.DieMessage(immediate=True))
-                    else:
-                        _safe_del(node)
-                elif PowerupBox is not None:
-                    dlg = node.getdelegate(PowerupBox)
-                    if dlg is not None:
-                        dlg.handlemessage(bs.DieMessage(immediate=True))
-            except Exception:
-                pass
-
-    def _local_pick_players(self) -> list[_HeroArenaPlayer]:
-        out: list[_HeroArenaPlayer] = []
-        for p in self.players:
-            if not p.in_round:
-                continue
-            try:
-                sp = p.sessionplayer
-                if not sp or not sp.exists():
-                    continue
-                if not getattr(sp, 'in_game', True):
-                    continue
-                dev = sp.inputdevice
-                if dev is None:
-                    continue
-                if getattr(dev, 'is_remote_control', False):
-                    continue
-                if int(getattr(dev, 'client_id', -1)) != -1:
-                    continue
-                out.append(p)
-            except Exception:
-                continue
-        return out
-
-    def _local_picker_player(self) -> _HeroArenaPlayer | None:
-        locals_list = self._local_pick_players()
-        if not locals_list:
-            self._ui_target_ref = None
-            return None
-        cur = self._ui_target_ref() if self._ui_target_ref is not None else None
-        if cur is not None and cur in locals_list:
-            return cur
-        chosen = locals_list[0]
-        self._ui_target_ref = weakref.ref(chosen)
-        return chosen
-
-    def _cycle_ui_target(self) -> None:
-        locals_list = self._local_pick_players()
-        if len(locals_list) <= 1:
-            return
-        cur = self._local_picker_player()
-        idx = (locals_list.index(cur) + 1) % len(locals_list) if cur in locals_list else 0
-        self._ui_target_ref = weakref.ref(locals_list[idx])
-        self._pick_ui_rev += 1
-        _hero_ui_push(_hero_pick_ui_tick)
-
-    def _init_player_pick(self, player: _HeroArenaPlayer) -> None:
-        choices = self._picker_choices()
-        if player.pick_id not in choices:
-            player.pick_id = 'classic' if 'classic' in choices else choices[0]
-        player.pick_idx = choices.index(player.pick_id)
-        player.ready = False
-        player.last_move_time = -10.0
-        player.stick_neutral = True
-
-    def on_player_join(self, player: _HeroArenaPlayer) -> None:
-        self._init_player_pick(player)
-        if self._phase == 'fight':
-            player.in_round = False
-            player.lives = 0
-            bs.broadcastmessage(
-                f'{player.getname()}: ждёт следующий раунд',
-                color=(1.0, 0.92, 0.45),
-            )
-            return
-        player.in_round = True
-        player.lives = self._lives_per_round
-        if self._phase == 'pick' and self.has_begun():
-            idx = len([p for p in self.players if p.in_round]) - 1
-            player.slot = self._spawn_pos_for_player(player, max(0, idx))
-            self._spawn_pick_preview(player, player.slot)
-            self._pick_ui_rev += 1
-            _hero_ui_push(_hero_pick_ui_tick)
-
-    def on_player_leave(self, player: _HeroArenaPlayer) -> None:
-        player.respawn_timer = None
-        if isinstance(player.actor, Spaz):
-            _hero_clear_safe(player.actor)
-        super().on_player_leave(player)
-        if self._phase == 'fight':
-            bs.timer(0.1, bs.WeakCallStrict(self._check_round_end))
-        elif self._phase == 'pick':
-            self._pick_ui_rev += 1
-            _hero_ui_push(_hero_pick_ui_tick)
-            bs.timer(0.1, bs.WeakCallStrict(self._check_all_ready))
-
-    def on_begin(self) -> None:
-        super().on_begin()
-        HeroArenaGame._current = weakref.ref(self)
-        self._update_scoreboard()
-        self._begin_pick_phase()
-
-    def _begin_pick_phase(self) -> None:
-        if self._ended:
-            return
-        self._clear_round_timers()
-        self._clear_round_entities()
-        self._round_num += 1
-        self._phase = 'pick'
-        self._pick_end_time = bs.time() + float(self._pick_time)
-        self._all_ready_fast = False
-        self._pick_ui_rev += 1
-        for i, player in enumerate(self.players):
-            self._init_player_pick(player)
-            player.in_round = True
-            player.lives = self._lives_per_round
-            player.slot = self._spawn_pos_for_player(player, i)
-            self._spawn_pick_preview(player, player.slot)
-        self._set_hud(
-            f'Раунд {self._round_num} | До {self._rounds_to_win} побед',
-            f'Выбор: {self._pick_time} сек',
-            (1.0, 0.90, 0.40),
-        )
-        _snd('swip', 0.65)
-        _hero_ui_push(_hero_pick_ui_tick)
-        self._pick_timer = bs.Timer(
-            0.2, bs.WeakCallStrict(self._pick_tick), repeat=True
-        )
-
-    def _spawn_pick_preview(
-        self, player: _HeroArenaPlayer, pos: tuple[float, float, float],
-        keep_old_pos: bool = True,
-    ) -> PlayerSpaz | None:
-        old = player.actor
-        player.replacing = True
-        if isinstance(old, Spaz):
-            if keep_old_pos and old.node:
-                try:
-                    pos = tuple(old.node.position)
-                except Exception:
-                    pass
-            _hero_clear_safe(old)
-            try:
-                old.handlemessage(bs.DieMessage(immediate=True))
-            except Exception:
-                pass
-        spec = _hero_arena_spec(player.pick_id)
-        char = _hero_arena_char(spec)
-        hcol = _hero_rgb(spec.get('color'), (0.72, 0.72, 0.78))
-        hhi = _hero_rgb(spec.get('highlight'), (1.0, 1.0, 1.0))
-        color = _hero_rgb(player.team.color, hcol) if not self._is_ffa else hcol
-        spaz = PlayerSpaz(
-            player=player,
-            color=color,
-            highlight=hhi,
-            character=char,
-            powerups_expire=True,
-        )
-        player.actor = spaz
-        player.replacing = False
-        if not spaz.node:
-            return None
-        spaz.node.name = player.getname()
-        spaz.node.name_color = _bright(color, 1.0)
-        spaz.node.invincible = True
-        spaz.handlemessage(bs.StandMessage(pos, 0.0))
-        spaz.connect_controls_to_player(
-            enable_jump=True,
-            enable_punch=True,
-            enable_pickup=True,
-            enable_bomb=True,
-            enable_run=False,
-            enable_fly=False,
-        )
-        self._update_pick_label(player)
-        return spaz
-
-    def _update_pick_label(self, player: _HeroArenaPlayer) -> None:
-        spaz = player.actor
-        if not isinstance(spaz, Spaz) or not spaz.node:
-            return
-        spec = _hero_arena_spec(player.pick_id)
-        name = _hero_arena_name(spec, player.pick_id)
-        tag = str(spec.get('short_tag') or '').strip()
-        if player.ready:
-            lines = f'{name}\nГОТОВ!'
-            col = (0.35, 1.0, 0.45)
-        else:
-            mid = f'{tag}\n' if tag else ''
-            lines = f'{name}\n{mid}[Удар/Прыжок - готово]'
-            col = _bright(_hero_rgb(spec.get('highlight'), (1.0, 0.92, 0.55)), 1.0)
-        _hero_attach_label(spaz, lines, col, scale=0.0135, y_offset=1.68)
-
-    def _select_hero_for_player(
-        self, player: _HeroArenaPlayer, hero_id: str,
-        unready: bool = True, play_sound: bool = True,
-    ) -> None:
-        if self._ended or self._phase != 'pick' or not player.in_round:
-            return
-        choices = self._picker_choices()
-        if hero_id not in choices:
-            return
-        changed = hero_id != player.pick_id
-        player.pick_id = hero_id
-        player.pick_idx = choices.index(hero_id)
-        if unready:
-            player.ready = False
-        if changed:
-            pos = player.slot or (0.0, 1.0, 0.0)
-            spaz = self._spawn_pick_preview(player, pos)
-            if spaz is not None and spaz.node:
-                spec = _hero_arena_spec(hero_id)
-                _ring(
-                    spaz.node.position,
-                    _hero_rgb(spec.get('color'), (1.0, 0.9, 0.4)),
-                    1.6, 0.28, owner=spaz.node, peak_opacity=0.55,
-                )
-            if play_sound:
-                _snd('tick', 0.55)
-        else:
-            self._update_pick_label(player)
-        self._pick_ui_rev += 1
-        _hero_ui_push(_hero_pick_ui_tick)
-
-    def _cycle_hero_for_player(self, player: _HeroArenaPlayer, step: int) -> None:
-        choices = self._picker_choices()
-        if not choices:
-            return
-        idx = (player.pick_idx + step) % len(choices)
-        self._select_hero_for_player(player, choices[idx], unready=True,
-                                     play_sound=True)
-
-    def _set_player_ready(self, player: _HeroArenaPlayer, ready: bool) -> None:
-        if self._ended or self._phase != 'pick' or not player.in_round:
-            return
-        if player.ready == ready:
-            return
-        player.ready = ready
-        self._update_pick_label(player)
-        spaz = player.actor
-        if ready and isinstance(spaz, Spaz) and spaz.node:
-            _snd('ding_small_high', 0.75)
-            _ring(
-                spaz.node.position, (0.28, 1.0, 0.42),
-                2.0, 0.32, owner=spaz.node, peak_opacity=0.62,
-            )
-            _flash(spaz.node.position_center, (0.28, 1.0, 0.42), 0.5, 0.7, 0.65)
-        elif not ready:
-            _snd('tick', 0.45)
-        self._pick_ui_rev += 1
-        _hero_ui_push(_hero_pick_ui_tick)
-        if ready:
-            self._check_all_ready()
-
-    def _check_all_ready(self) -> None:
-        if self._ended or self._phase != 'pick':
-            return
-        humans = [p for p in self.players if p.in_round]
-        if humans and all(p.ready for p in humans):
-            if not self._all_ready_fast:
-                self._all_ready_fast = True
-                self._pick_end_time = min(
-                    self._pick_end_time, bs.time() + _HERO_PICK_ALL_READY_DELAY
-                )
-                self._pick_ui_rev += 1
-                _hero_ui_push(_hero_pick_ui_tick)
-
-    def _pick_tick(self) -> None:
-        if self._ended or self._phase != 'pick':
-            return
-        for p in self.players:
-            actor = p.actor
-            if isinstance(actor, Spaz) and actor.node:
-                try:
-                    if not actor.node.invincible:
-                        actor.node.invincible = True
-                except Exception:
-                    pass
-        rem = self._pick_end_time - bs.time()
-        secs = max(0, int(math.ceil(rem)))
-        self._set_hud(
-            f'Раунд {self._round_num} | До {self._rounds_to_win} побед',
-            f'Выбор: {secs} сек',
-            (1.0, 0.90, 0.40) if secs > 3 else (1.0, 0.42, 0.32),
-        )
-        if rem <= 0.0:
-            self._start_fight()
-
-    def _spawn_player_fighter(
-        self, player: _HeroArenaPlayer, is_respawn: bool = False
-    ) -> PlayerSpaz | None:
-        if not player.in_round:
-            return None
-        roster = self._fight_roster()
-        hid = player.round_hero_id
-        if hid == _HERO_RANDOM_ID or hid not in roster:
-            hid = random.choice(roster)
-            player.round_hero_id = hid
-        spec = _hero_arena_spec(hid)
-        char = _hero_arena_char(spec)
-        hcol = _hero_rgb(spec.get('color'), (0.72, 0.72, 0.78))
-        hhi = _hero_rgb(spec.get('highlight'), (1.0, 1.0, 1.0))
-        color = _hero_rgb(player.team.color, hcol) if not self._is_ffa else hcol
-        idx = self.players.index(player) if player in self.players else 0
-        pos = self._spawn_pos_for_player(player, idx)
-        spaz = PlayerSpaz(
-            player=player,
-            color=color,
-            highlight=hhi,
-            character=char,
-            powerups_expire=True,
-        )
-        player.actor = spaz
-        if not spaz.node:
-            return None
-        spaz.node.name = player.getname()
-        spaz.node.name_color = _bright(color, 1.0)
-        if not is_respawn:
-            spaz.node.invincible = False
-        spaz.handlemessage(bs.StandMessage(pos, 0.0))
-        spaz.connect_controls_to_player(enable_bomb=True)
-        try:
-            _hero_apply(spaz, hid, start_charge=self._start_charge)
-        except Exception:
-            logging.exception('BSM: _hero_apply failed for player %s', hid)
-        tag = str(spec.get('short_tag') or '').strip()
-        if self._lives_per_round > 1:
-            hearts = _hearts(player.lives)
-            txt = f'{hearts}\n{tag}' if tag else hearts
-            _hero_attach_label(spaz, txt, (1.0, 0.36, 0.36),
-                               scale=0.014, y_offset=1.55)
-        elif tag:
-            _hero_attach_label(spaz, tag, _bright(hhi, 1.0),
-                               scale=0.012, y_offset=1.52)
-        return spaz
-
-    def _respawn_player_fighter(self, player: _HeroArenaPlayer) -> None:
-        player.respawn_timer = None
-        if (self._ended or self._phase != 'fight'
-                or not player.exists() or not player.in_round
-                or player.lives <= 0):
-            return
-        self._spawn_player_fighter(player, is_respawn=True)
-
-    def _respawn_bot(self, bot: _HeroArenaBot) -> None:
-        bot.bsm_respawn_timer = None
-        if (self._ended or self._phase != 'fight'
-                or bot not in self._bots or bot.lives <= 0):
-            return
-        fresh = _HeroArenaBot(
-            self,
-            bot.bsm_level,
-            bot.bsm_name,
-            bot.hero_id,
-            bot.bsm_home,
-            bot.lives,
-            team=bot._team_ref,
-            is_ffa=bot.bsm_is_ffa,
-            start_charge=self._start_charge,
-            start_invincible=True,
-        )
-        self._bots[self._bots.index(bot)] = fresh
-
-    def _start_fight(self) -> None:
-        if self._ended or self._phase != 'pick':
-            return
-        self._clear_round_timers()
-        self._clear_round_entities()
-        self._phase = 'fight'
-        self._fight_end_time = bs.time() + float(self._round_time)
-        self._pick_ui_rev += 1
-        _hero_ui_push(_hero_pick_destroy_ui)
-
-        roster = self._fight_roster()
-        for p in self.players:
-            if not p.in_round:
-                continue
-            p.lives = self._lives_per_round
-            if p.pick_id == _HERO_RANDOM_ID or p.pick_id not in roster:
-                p.round_hero_id = random.choice(roster)
-            else:
-                p.round_hero_id = p.pick_id
-            self._spawn_player_fighter(p, is_respawn=False)
-
-        bot_names = random.sample(
-            _BOT_NAMES, min(len(_BOT_NAMES), self._bot_count)
-        )
-        team_loads: dict[_HeroArenaTeam, int] = {
-            t: len([p for p in t.players if p.in_round]) for t in self.teams
-        }
-        team_bot_idx: dict[_HeroArenaTeam, int] = {t: 0 for t in self.teams}
-        for i in range(self._bot_count):
-            name = bot_names[i] if i < len(bot_names) else f'Бот {i + 1}'
-            hid = random.choice(roster)
-            bot_team: _HeroArenaTeam | None = None
-            if not self._is_ffa and self.teams:
-                bot_team = min(self.teams, key=lambda t: team_loads.get(t, 0))
-                team_loads[bot_team] = team_loads.get(bot_team, 0) + 1
-                sidx = team_bot_idx.get(bot_team, 0)
-                team_bot_idx[bot_team] = sidx + 1
-                pos = self._spawn_pos_for_bot(bot_team, sidx)
-            else:
-                pos = self._spawn_pos_for_bot(None, len(self.players) + i)
-            bot = _HeroArenaBot(
-                self,
-                self._bot_level,
-                name,
-                hid,
-                pos,
-                self._lives_per_round,
-                team=bot_team,
-                is_ffa=self._is_ffa,
-                start_charge=self._start_charge,
-                start_invincible=False,
-            )
-            self._bots.append(bot)
-
-        sides, _, _ = self._living_sides_state()
-        self._round_started_sides = sides
-        self._set_hud(
-            f'Раунд {self._round_num} | До {self._rounds_to_win} побед',
-            f'{self._round_time} сек',
-            (1.0, 0.90, 0.40),
-        )
-        _snd('gong', 0.8)
-        bs.broadcastmessage(
-            f'Раунд {self._round_num}', color=(1.0, 0.92, 0.45)
-        )
-        self._fight_timer = bs.Timer(
-            0.25, bs.WeakCallStrict(self._fight_tick), repeat=True
-        )
-        if self._powerups_enabled:
-            self._powerup_timer = bs.Timer(
-                _HERO_POWERUP_FIRST_DELAY,
-                bs.WeakCallStrict(self._start_powerup_loop),
-            )
-
-    def _start_powerup_loop(self) -> None:
-        if self._ended or self._phase != 'fight' or not self._powerups_enabled:
-            return
-        self._spawn_powerup()
-        self._powerup_timer = bs.Timer(
-            _HERO_POWERUP_INTERVAL,
-            bs.WeakCallStrict(self._spawn_powerup),
-            repeat=True,
-        )
-
-    def _spawn_powerup(self) -> None:
-        if self._ended or self._phase != 'fight' or not self._powerups_enabled:
-            return
-        try:
-            from bascenev1lib.actor.powerupbox import (
-                PowerupBox,
-                PowerupBoxFactory,
-            )
-            existing = 0
-            for n in bs.getnodes():
-                if not n:
-                    continue
-                dlg = n.getdelegate(PowerupBox)
-                if dlg is not None:
-                    existing += 1
-            if existing >= _HERO_POWERUP_MAX:
+            if not _heroes_enabled:
+                if _hero_id(spaz) == 'sapper':
+                    spaz._hero_saved_mines = int(  # type: ignore[attr-defined]
+                        getattr(spaz, 'land_mine_count', 0)
+                    )
+                    try:
+                        spaz.set_land_mine_count(0)
+                    except Exception:
+                        pass
+                _hero_clear(spaz)
+                _hero_clear_tag(spaz)
+                spaz._bsm_hero = None  # type: ignore[attr-defined]
+                spaz.bomb_type = 'normal'
+                spaz.bomb_type_default = 'normal'
                 return
-            pts = _hero_map_point_list(self.map, ('powerup_spawn',))
-            if not pts:
-                pts = _hero_map_point_list(self.map, ('ffa_spawn', 'spawn'))
-            pos = random.choice(pts) if pts else (
-                random.uniform(-4.0, 4.0), 3.0, random.uniform(-2.0, 2.0)
+            resolved = (
+                random.choice(_hero_roster(_heroes_universal))
+                if hero_id == _HERO_RANDOM_ID
+                else hero_id
             )
-            ptype = PowerupBoxFactory.get().get_random_powerup_type()
-            PowerupBox(position=pos, poweruptype=ptype).autoretain()
+            if hero_id != _HERO_RANDOM_ID and _hero_id(spaz) == resolved:
+                return
+            _hero_apply(spaz, resolved, live_swap=True)
+            _hero_attach_tag(spaz, resolved)
+            spec = _hero_ui_spec(resolved)
+            col = _hero_rgb(spec.get('color'), (0.95, 0.80, 0.25))
+            pos = spaz.node.position
+            _snd('tick', 0.55, pos)
+            _ring(pos, col, 1.8, 0.24, owner=spaz.node, peak_opacity=0.52)
+            name = str(spec.get('name') or resolved)
+            cur_char = getattr(spaz, '_hero_spawn_char', getattr(player, 'character', ''))
+            want_char = _hero_appearance(spec)
+            if resolved != _HERO_UNIVERSAL_ID and cur_char != want_char:
+                _popup_text(f'{name} (скин со спавна)', pos, col)
+            else:
+                _popup_text(name, pos, col)
+    except Exception:
+        pass
+
+
+def _hero_destroy_btn() -> None:
+    global _hero_btn_root, _hero_btn_widget, _hero_btn_vsize, _hero_btn_label_cache
+    root = _hero_btn_root
+    _hero_btn_root = None
+    _hero_btn_widget = None
+    _hero_btn_vsize = None
+    _hero_btn_label_cache = None
+    if root is not None:
+        try:
+            root.delete()
         except Exception:
             pass
 
-    def _living_sides_state(
-        self,
-    ) -> tuple[int, _HeroArenaTeam | None, str]:
-        living_teams: dict[_HeroArenaTeam, str] = {}
-        living_ffa_bots: list[_HeroArenaBot] = []
-        for p in self.players:
-            if p.in_round and p.lives > 0:
-                if p.team not in living_teams:
-                    living_teams[p.team] = (
-                        p.team.name if not self._is_ffa else p.getname()
-                    )
-        for bot in self._bots:
-            if bot.lives <= 0 or bot.bsm_out:
-                continue
-            if not self._is_ffa and bot._team_ref is not None:
-                if bot._team_ref not in living_teams:
-                    living_teams[bot._team_ref] = bot._team_ref.name
-            else:
-                living_ffa_bots.append(bot)
-        sides = len(living_teams) + len(living_ffa_bots)
-        if sides == 1:
-            if living_teams:
-                t, name = next(iter(living_teams.items()))
-                return 1, t, name
-            b = living_ffa_bots[0]
-            return 1, None, b.bsm_name
-        return sides, None, ''
 
-    def _fight_tick(self) -> None:
-        if self._ended or self._phase != 'fight':
-            return
-        rem = self._fight_end_time - bs.time()
-        secs = max(0, int(math.ceil(rem)))
-        self._set_hud(
-            f'Раунд {self._round_num} | До {self._rounds_to_win} побед',
-            f'{secs} сек',
-            (1.0, 0.90, 0.40) if secs > 10 else (1.0, 0.36, 0.30),
-        )
-        if rem <= 0.0:
-            if self._round_started_sides < 2:
-                self._finish_round(None, '')
-            else:
-                sides, win_team, win_name = self._living_sides_state()
-                if sides == 1:
-                    self._finish_round(win_team, win_name)
-                else:
-                    self._finish_round(None, '')
-            return
-        self._check_round_end()
-
-    def _check_round_end(self) -> None:
-        if self._ended or self._phase != 'fight':
-            return
-        sides, win_team, win_name = self._living_sides_state()
-        if self._round_started_sides < 2:
-            if sides == 0:
-                self._finish_round(None, '')
-            return
-        if sides <= 1:
-            self._finish_round(win_team, win_name)
-
-    def _finish_round(
-        self, win_team: _HeroArenaTeam | None, win_name: str
-    ) -> None:
-        if self._ended or self._phase != 'fight':
-            return
-        self._clear_round_timers()
-        self._phase = 'round_over'
-        for bot in self._bots:
-            bot._stop_ai()
-        champion = False
-        if self._round_started_sides < 2:
-            msg = 'Время вышло'
-            _snd('swip', 0.7)
-        elif win_team is not None:
-            win_team.score += 1
-            self._update_scoreboard()
-            msg = f'Раунд за {win_name}'
-            _snd('cheer', 0.8)
-            champion = any(t.score >= self._rounds_to_win for t in self.teams)
-        elif win_name:
-            msg = f'Раунд за {win_name}'
-            _snd('boo', 0.6)
-        else:
-            msg = 'Ничья'
-            _snd('boo', 0.5)
-        self._set_hud(
-            f'Раунд {self._round_num} | До {self._rounds_to_win} побед',
-            msg,
-            (0.42, 1.0, 0.52) if win_team is not None else (1.0, 0.90, 0.40),
-        )
-        bs.broadcastmessage(msg, color=(1.0, 0.92, 0.35), top=True)
-        if champion:
-            self._next_phase_timer = bs.Timer(
-                _HERO_ROUND_OVER_DELAY, bs.WeakCallStrict(self.end_game)
-            )
-        else:
-            self._next_phase_timer = bs.Timer(
-                _HERO_ROUND_OVER_DELAY,
-                bs.WeakCallStrict(self._begin_pick_phase),
-            )
-
-    def bsm_bot_down(self, bot: _HeroArenaBot) -> None:
-        if self._ended or self._phase != 'fight' or bot.bsm_out:
-            return
-        bot.lives -= 1
-        if bot.lives > 0:
-            bot.bsm_respawn_timer = bs.Timer(
-                _HERO_BOT_RESPAWN_DELAY, _wcall(self._respawn_bot, bot)
-            )
-        else:
-            bot.bsm_out = True
-        self._check_round_end()
-
-    def handlemessage(self, msg: Any) -> Any:
-        if isinstance(msg, bs.PlayerDiedMessage):
-            super().handlemessage(msg)
-            player = msg.getplayer(_HeroArenaPlayer)
-            if self._phase == 'pick':
-                if player.in_round and not player.replacing and not self._ended:
-                    pos = player.slot or (0.0, 1.0, 0.0)
-                    self._spawn_pick_preview(player, pos, keep_old_pos=False)
-                return None
-            if self._phase != 'fight' or not player.in_round:
-                return None
-            if player.lives > 0:
-                player.lives -= 1
-                if player.lives > 0 and not self._ended:
-                    player.respawn_timer = bs.Timer(
-                        _HERO_PLAYER_RESPAWN_DELAY,
-                        bs.WeakCallStrict(self._respawn_player_fighter, player),
-                    )
-                else:
-                    bs.broadcastmessage(
-                        f'{player.getname()} выбыл',
-                        color=(1.0, 0.55, 0.45),
-                    )
-            self._check_round_end()
-            return None
-        return super().handlemessage(msg)
-
-    def end_game(self) -> None:
-        if self._ended:
-            return
-        self._ended = True
-        self._clear_round_timers()
-        _hero_ui_push(_hero_pick_destroy_ui)
-        results = bs.GameResults()
-        for team in self.teams:
-            results.set_team_score(team, team.score)
-        self.end(results=results)
-
-    def on_end(self) -> None:
-        self._ended = True
-        if HeroArenaGame._current is not None and HeroArenaGame._current() is self:
-            HeroArenaGame._current = None
-        self._clear_round_timers()
-        self._clear_round_entities()
-        _safe_del(self._hud_info_node)
-        _safe_del(self._hud_timer_node)
-        self._hud_info_node = None
-        self._hud_timer_node = None
-        _hero_ui_push(_hero_pick_destroy_ui)
-        super().on_end()
-
-    def on_expire(self) -> None:
-        self._ended = True
-        if HeroArenaGame._current is not None and HeroArenaGame._current() is self:
-            HeroArenaGame._current = None
-        self._clear_round_timers()
-        self._clear_round_entities()
-        _safe_del(self._hud_info_node)
-        _safe_del(self._hud_timer_node)
-        self._hud_info_node = None
-        self._hud_timer_node = None
-        _hero_ui_push(_hero_pick_destroy_ui)
-        super().on_expire()
-
-
-def _hero_arena_on_input(spaz: Spaz, action: str, value: float = 0.0) -> bool:
-    """Перехватывает ввод в фазе выбора «Арены героев». True = поглощён."""
-    game = HeroArenaGame.current()
-    if game is None or game._phase != 'pick':
-        return False
-    if not isinstance(spaz, PlayerSpaz):
-        return False
-    player = spaz.getplayer(_HeroArenaPlayer)
-    if player is None or not player.in_round:
-        return False
-    if player.replacing or player.actor is not spaz or getattr(spaz, '_dead', False):
-        return True
-    if action in ('left_right', 'move'):
-        val = float(value)
-        if abs(val) < 0.35:
-            player.stick_neutral = True
-            return True
-        if abs(val) >= 0.55:
-            now = bs.time()
-            if player.stick_neutral or (now - player.last_move_time) >= _HERO_PICK_MOVE_CD:
-                player.stick_neutral = False
-                player.last_move_time = now
-                game._cycle_hero_for_player(player, 1 if val > 0.0 else -1)
-        return True
-    if action == 'jump':
-        game._set_player_ready(player, True)
-        return False
-    if action == 'punch':
-        game._set_player_ready(player, True)
-        return True
-    if action in ('up_down', 'bomb', 'pickup', 'hold_position'):
-        return True
-    return False
-
-
-# ------------------- Нативный UI выбора героя (bauiv1) ----------------------
-
-
-def _hero_pick_destroy_ui() -> None:
-    st = _hero_pick_ui_state
+def _hero_destroy_panel() -> None:
+    st = _hero_panel_state
     root = st.get('root')
     st['root'] = None
     st['vsize'] = None
-    st['game_ref'] = None
+    st['act_ref'] = None
     st['choices'] = None
-    st['target_ref'] = None
     st['rev'] = -1
     st['last_sec'] = -1
     st['show_switcher'] = False
     st['timer_txt'] = None
     st['tip_txt'] = None
+    st['heroes_btn'] = None
+    st['univ_btn'] = None
     st['switch_btn'] = None
     st['ready_btn'] = None
     st['card_frames'] = []
@@ -11945,155 +10914,277 @@ def _hero_pick_destroy_ui() -> None:
             pass
 
 
-def _hero_pick_card_click(game_ref: weakref.ref, hero_id: str) -> None:
-    game = game_ref()
-    if game is None or game.expired:
+def _hero_close_panel() -> None:
+    global _hero_panel_open, _hero_panel_auto_close_at, _hero_panel_rev
+    _hero_panel_open = False
+    _hero_panel_auto_close_at = 0.0
+    _hero_panel_rev += 1
+    _hero_ui_push(_hero_destroy_panel)
+
+
+def _hero_toggle_panel() -> None:
+    global _hero_panel_open, _hero_panel_auto_close_at, _hero_panel_rev
+    _hero_panel_open = not _hero_panel_open
+    _hero_panel_auto_close_at = 0.0
+    _hero_panel_rev += 1
+    _hero_ui_push(_hero_pick_ui_tick)
+
+
+def _hero_toggle_enabled() -> None:
+    global _heroes_enabled, _hero_panel_rev
+    _hero_load_prefs()
+    _heroes_enabled = not _heroes_enabled
+    _hero_save_prefs()
+    _hero_panel_rev += 1
+    act = _foreground_match_activity()
+    if _hero_activity_supports_heroes(act):
+        for p in getattr(act, 'players', None) or ():
+            _hero_apply_live_to_player(act, p, _hero_get_pick(p))
+    _hero_ui_push(_hero_pick_ui_tick)
+
+
+def _hero_toggle_universal() -> None:
+    global _heroes_universal, _hero_panel_rev
+    _hero_load_prefs()
+    _heroes_universal = not _heroes_universal
+    if not _heroes_universal:
+        migrated_keys: set[str] = set()
+        for k, v in list(_hero_picks_map.items()):
+            if v == _HERO_UNIVERSAL_ID:
+                _hero_picks_map[k] = 'classic'
+                migrated_keys.add(k)
+        if migrated_keys:
+            act = _foreground_match_activity()
+            if _hero_activity_supports_heroes(act):
+                for p in getattr(act, 'players', None) or ():
+                    if _hero_player_key(p) in migrated_keys:
+                        _hero_apply_live_to_player(act, p, 'classic')
+    _hero_save_prefs()
+    _hero_panel_rev += 1
+    _hero_ui_push(_hero_pick_ui_tick)
+
+
+def _hero_card_click(hero_id: str) -> None:
+    global _hero_panel_rev, _hero_panel_auto_close_at
+    act = _foreground_match_activity()
+    if not _hero_activity_supports_heroes(act):
         return
-    try:
-        with game.context:
-            if game._phase != 'pick':
-                return
-            player = game._local_picker_player()
-            if player is not None:
-                game._select_hero_for_player(
-                    player, hero_id, unready=True, play_sound=True
-                )
-    except Exception:
-        pass
-
-
-def _hero_pick_toggle_ready(game_ref: weakref.ref) -> None:
-    game = game_ref()
-    if game is None or game.expired:
+    target = _hero_pick_target(act)
+    if target is None:
         return
-    try:
-        with game.context:
-            if game._phase != 'pick':
-                return
-            player = game._local_picker_player()
-            if player is not None:
-                game._set_player_ready(player, not player.ready)
-    except Exception:
-        pass
+    _hero_picks_map[_hero_player_key(target)] = hero_id
+    _hero_save_prefs()
+    if _hero_panel_auto_close_at > 0.0:
+        _hero_panel_auto_close_at = babase.apptime() + 4.5
+    if _heroes_enabled:
+        _hero_apply_live_to_player(act, target, hero_id)
+    _hero_panel_rev += 1
+    _hero_ui_push(_hero_pick_ui_tick)
 
 
-def _hero_pick_cycle_target(game_ref: weakref.ref) -> None:
-    game = game_ref()
-    if game is None or game.expired:
+def _hero_cycle_target() -> None:
+    global _hero_panel_target_key, _hero_panel_rev
+    act = _foreground_match_activity()
+    if not _hero_activity_supports_heroes(act):
         return
-    try:
-        with game.context:
-            if game._phase != 'pick':
-                return
-            game._cycle_ui_target()
-    except Exception:
-        pass
+    locals_list = _hero_local_players(act)
+    if len(locals_list) <= 1:
+        return
+    cur = _hero_pick_target(act)
+    idx = (
+        (locals_list.index(cur) + 1) % len(locals_list)
+        if cur in locals_list
+        else 0
+    )
+    _hero_panel_target_key = _hero_player_key(locals_list[idx])
+    _hero_panel_rev += 1
+    _hero_ui_push(_hero_pick_ui_tick)
 
 
-def _hero_pick_update_widgets(
-    bui: Any, game: HeroArenaGame, target: _HeroArenaPlayer,
-    choices: list[str], secs: int,
-) -> None:
-    st = _hero_pick_ui_state
-    timer_txt = st.get('timer_txt')
-    if timer_txt is not None:
-        try:
-            bui.textwidget(
-                edit=timer_txt,
-                text=f'{secs} сек',
-                color=((1.0, 0.88, 0.36, 1.0) if secs > 3
-                       else (1.0, 0.42, 0.32, 1.0)),
-            )
-        except Exception:
-            pass
-    spec = _hero_arena_spec(target.pick_id)
-    tip_txt = st.get('tip_txt')
-    if tip_txt is not None:
-        try:
-            bui.textwidget(
-                edit=tip_txt,
-                text=_hero_arena_tip_line(spec, target.pick_id),
-            )
-        except Exception:
-            pass
-    switch_btn = st.get('switch_btn')
-    if switch_btn is not None:
-        try:
-            bui.buttonwidget(
-                edit=switch_btn,
-                label=f'Клик для: {target.getname()}',
-            )
-        except Exception:
-            pass
-    ready_btn = st.get('ready_btn')
-    if ready_btn is not None:
-        try:
-            if target.ready:
-                bui.buttonwidget(
-                    edit=ready_btn,
-                    label='ВЫБРАНО',
-                    color=(0.14, 0.48, 0.56),
-                    textcolor=(0.92, 1.0, 0.96),
-                )
-            else:
-                bui.buttonwidget(
-                    edit=ready_btn,
-                    label='ГОТОВ',
-                    color=(0.22, 0.68, 0.28),
-                    textcolor=(1.0, 1.0, 1.0),
-                )
-        except Exception:
-            pass
-    frames = st.get('card_frames') or []
-    labels = st.get('card_labels') or []
-    for i, hid in enumerate(choices):
-        selected = hid == target.pick_id
-        if i < len(frames):
-            try:
-                if selected and target.ready:
-                    fcol = (0.24, 0.92, 0.38)
-                elif selected:
-                    fcol = (1.0, 0.84, 0.20)
-                else:
-                    fcol = (0.14, 0.19, 0.25)
-                bui.buttonwidget(edit=frames[i], color=fcol)
-            except Exception:
-                pass
-        if i < len(labels):
-            try:
-                lcol = ((1.0, 0.94, 0.52, 1.0) if selected
-                        else (0.86, 0.90, 0.95, 0.92))
-                bui.textwidget(edit=labels[i], color=lcol)
-            except Exception:
-                pass
+def _hero_btn_label_and_color(act: Any) -> tuple[str, tuple[float, float, float]]:
+    if not _heroes_enabled:
+        return ('БОЙЦЫ: ВЫКЛ', (0.28, 0.30, 0.35))
+    target = _hero_pick_target(act)
+    pick = _hero_get_pick(target) if target is not None else 'classic'
+    spec = _hero_ui_spec(pick)
+    name = str(spec.get('name') or 'Боец')
+    base = _hero_rgb(spec.get('color'), (0.26, 0.50, 0.72))
+    # Keep clay button readable under white label text.
+    btn_col = (
+        max(0.18, min(0.76, base[0] * 0.78)),
+        max(0.18, min(0.76, base[1] * 0.78)),
+        max(0.18, min(0.76, base[2] * 0.78)),
+    )
+    return (f'БОЕЦ: {name}', btn_col)
 
 
-def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
+def _hero_ensure_btn(act: Any) -> None:
+    global _hero_btn_root, _hero_btn_widget, _hero_btn_vsize, _hero_btn_label_cache
     try:
         import bauiv1 as bui
-    except Exception:
-        return
-    if game.expired or game._phase != 'pick':
-        _hero_pick_destroy_ui()
-        return
-    target = game._local_picker_player()
-    if target is None:
-        _hero_pick_destroy_ui()
-        return
-    choices = game._picker_choices()
-    locals_count = len(game._local_pick_players())
-    show_switcher = locals_count > 1
-    rem = game._pick_end_time - bs.time()
-    secs = max(0, int(math.ceil(rem)))
-
-    try:
         overlay = bui.get_special_widget('overlay_stack')
         vw, vh = bui.get_virtual_screen_size()
     except Exception:
         return
     vsize = (round(float(vw), 1), round(float(vh), 1))
-    st = _hero_pick_ui_state
-    prev_game = st['game_ref']() if st.get('game_ref') is not None else None
+    lbl_col = _hero_btn_label_and_color(act)
+    root = _hero_btn_root
+    alive = False
+    if root is not None:
+        try:
+            alive = bool(root.exists())
+        except Exception:
+            alive = False
+    if alive and _hero_btn_vsize == vsize:
+        if _hero_btn_label_cache != lbl_col and _hero_btn_widget is not None:
+            try:
+                bui.buttonwidget(
+                    edit=_hero_btn_widget,
+                    label=lbl_col[0],
+                    color=lbl_col[1],
+                )
+                _hero_btn_label_cache = lbl_col
+            except Exception:
+                pass
+        return
+
+    _hero_destroy_btn()
+    bw, bh = 148.0, 40.0
+    ox = float(vw) * 0.5 - 388.0
+    oy = float(vh) * 0.5 - 32.0
+    try:
+        root = bui.containerwidget(
+            parent=overlay,
+            size=(bw, bh),
+            stack_offset=(ox, oy),
+            background=False,
+            claims_left_right=False,
+            claims_tab=False,
+            selection_loop_to_parent=False,
+        )
+        btn = bui.buttonwidget(
+            parent=root,
+            position=(0.0, 0.0),
+            size=(bw, bh),
+            label=lbl_col[0],
+            text_scale=0.68,
+            color=lbl_col[1],
+            textcolor=(1.0, 1.0, 1.0),
+            button_type='square',
+            enable_sound=True,
+            selectable=False,
+            on_activate_call=_hero_toggle_panel,
+        )
+        _hero_btn_root = root
+        _hero_btn_widget = btn
+        _hero_btn_vsize = vsize
+        _hero_btn_label_cache = lbl_col
+    except Exception:
+        _hero_destroy_btn()
+
+
+def _hero_update_panel_widgets(
+    bui: Any, target_pick: str, target_name: str, choices: list[str], secs: int
+) -> None:
+    st = _hero_panel_state
+    timer_txt = st.get('timer_txt')
+    if timer_txt is not None:
+        try:
+            bui.textwidget(
+                edit=timer_txt,
+                text=f'{secs} сек' if secs > 0 else '',
+                color=(
+                    (1.0, 0.88, 0.36, 1.0)
+                    if secs > 3
+                    else (1.0, 0.42, 0.32, 1.0)
+                ),
+            )
+        except Exception:
+            pass
+    tip_txt = st.get('tip_txt')
+    if tip_txt is not None:
+        try:
+            tip = (
+                _hero_tip_line(target_pick)
+                if _heroes_enabled
+                else 'Режим бойцов выключен. Нажмите «Бойцы: ВЫКЛ», чтобы включить.'
+            )
+            bui.textwidget(edit=tip_txt, text=tip)
+        except Exception:
+            pass
+    hbtn = st.get('heroes_btn')
+    if hbtn is not None:
+        try:
+            bui.buttonwidget(
+                edit=hbtn,
+                label='БОЙЦЫ: ВКЛ' if _heroes_enabled else 'БОЙЦЫ: ВЫКЛ',
+                color=(0.20, 0.62, 0.30) if _heroes_enabled else (0.36, 0.32, 0.36),
+            )
+        except Exception:
+            pass
+    ubtn = st.get('univ_btn')
+    if ubtn is not None:
+        try:
+            bui.buttonwidget(
+                edit=ubtn,
+                label='УНИВЕРСАЛ: ВКЛ' if _heroes_universal else 'УНИВЕРСАЛ: ВЫКЛ',
+                color=(0.16, 0.56, 0.54) if _heroes_universal else (0.30, 0.34, 0.40),
+            )
+        except Exception:
+            pass
+    sbtn = st.get('switch_btn')
+    if sbtn is not None:
+        try:
+            bui.buttonwidget(edit=sbtn, label=f'Для: {target_name}')
+        except Exception:
+            pass
+    frames = st.get('card_frames') or []
+    labels = st.get('card_labels') or []
+    for i, hid in enumerate(choices):
+        selected = _heroes_enabled and hid == target_pick
+        if i < len(frames):
+            try:
+                fcol = (1.0, 0.84, 0.20) if selected else (0.14, 0.19, 0.25)
+                bui.buttonwidget(edit=frames[i], color=fcol)
+            except Exception:
+                pass
+        if i < len(labels):
+            try:
+                lcol = (
+                    (1.0, 0.94, 0.52, 1.0)
+                    if selected
+                    else (0.86, 0.90, 0.95, 0.92)
+                )
+                bui.textwidget(edit=labels[i], color=lcol)
+            except Exception:
+                pass
+
+
+def _hero_ensure_panel(act: Any) -> None:
+    try:
+        import bauiv1 as bui
+        overlay = bui.get_special_widget('overlay_stack')
+        vw, vh = bui.get_virtual_screen_size()
+    except Exception:
+        return
+    target = _hero_pick_target(act)
+    if target is None:
+        _hero_destroy_panel()
+        return
+    target_pick = _hero_get_pick(target)
+    try:
+        target_name = str(target.getname() or 'Игрок')
+    except Exception:
+        target_name = 'Игрок'
+    choices = _hero_choices()
+    show_switcher = len(_hero_local_players(act)) > 1
+    secs = 0
+    if _hero_panel_auto_close_at > 0.0:
+        secs = max(0, int(math.ceil(_hero_panel_auto_close_at - babase.apptime())))
+
+    vsize = (round(float(vw), 1), round(float(vh), 1))
+    st = _hero_panel_state
+    prev_act = st['act_ref']() if st.get('act_ref') is not None else None
     root = st.get('root')
     alive = False
     if root is not None:
@@ -12101,38 +11192,43 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
             alive = bool(root.exists())
         except Exception:
             alive = False
-    if (alive and prev_game is game and st.get('vsize') == vsize
-            and st.get('choices') == choices
-            and st.get('show_switcher') == show_switcher):
-        if st.get('rev') != game._pick_ui_rev or st.get('last_sec') != secs:
-            st['rev'] = game._pick_ui_rev
+    if (
+        alive
+        and prev_act is act
+        and st.get('vsize') == vsize
+        and st.get('choices') == choices
+        and st.get('show_switcher') == show_switcher
+    ):
+        if st.get('rev') != _hero_panel_rev or st.get('last_sec') != secs:
+            st['rev'] = _hero_panel_rev
             st['last_sec'] = secs
-            st['target_ref'] = weakref.ref(target)
-            _hero_pick_update_widgets(bui, game, target, choices, secs)
+            _hero_update_panel_widgets(bui, target_pick, target_name, choices, secs)
         return
 
-    _hero_pick_destroy_ui()
-    game_ref = weakref.ref(game)
+    _hero_destroy_panel()
 
     count = max(1, len(choices))
     pad_x = 18.0
     gap = 10.0
     max_tray_w = max(360.0, min(float(vw) - 24.0, 960.0))
-    card_w = min(84.0, max(58.0, (max_tray_w - 2.0 * pad_x - (count - 1) * gap) / count))
+    card_w = min(
+        82.0,
+        max(56.0, (max_tray_w - 2.0 * pad_x - (count - 1) * gap) / count),
+    )
     card_h = card_w
     tray_w = min(max_tray_w, 2.0 * pad_x + count * card_w + (count - 1) * gap)
-    row_cards_y = 76.0
-    tip_y = row_cards_y + card_h + 18.0
-    header_y = tip_y + 26.0
+    row_cards_y = 78.0
+    tip_y = row_cards_y + card_h + 20.0
+    header_y = tip_y + 28.0
     tray_h = header_y + 24.0
-    ox = 0.0
     oy = -float(vh) * 0.5 + tray_h * 0.5 + 12.0
 
     try:
+        hx = max(172.0, tray_w * 0.25)
         root = bui.containerwidget(
             parent=overlay,
             size=(tray_w, tray_h),
-            stack_offset=(ox, oy),
+            stack_offset=(0.0, oy),
             background=True,
             color=(0.22, 0.29, 0.37),
             claims_left_right=False,
@@ -12144,52 +11240,86 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
             text='ВЫБЕРИ БОЙЦА',
             position=(pad_x + 4.0, header_y),
             size=(0.0, 0.0),
-            scale=0.82,
-            maxwidth=tray_w * 0.45,
+            scale=0.74,
+            maxwidth=max(100.0, hx - (pad_x + 4.0) - 10.0),
             h_align='left',
             v_align='center',
             color=(1.0, 0.95, 0.80, 1.0),
             shadow=0.7,
             flatness=0.5,
         )
+        b_gap = 8.0
+        heroes_btn = bui.buttonwidget(
+            parent=root,
+            button_type='square',
+            position=(hx, header_y - 14.0),
+            size=(126.0, 28.0),
+            label='БОЙЦЫ: ВКЛ' if _heroes_enabled else 'БОЙЦЫ: ВЫКЛ',
+            text_scale=0.54,
+            color=(0.20, 0.62, 0.30) if _heroes_enabled else (0.36, 0.32, 0.36),
+            textcolor=(1.0, 1.0, 1.0),
+            enable_sound=True,
+            selectable=False,
+            on_activate_call=_hero_toggle_enabled,
+        )
+        ux = hx + 126.0 + b_gap
+        univ_btn = bui.buttonwidget(
+            parent=root,
+            button_type='square',
+            position=(ux, header_y - 14.0),
+            size=(148.0, 28.0),
+            label='УНИВЕРСАЛ: ВКЛ' if _heroes_universal else 'УНИВЕРСАЛ: ВЫКЛ',
+            text_scale=0.52,
+            color=(0.16, 0.56, 0.54) if _heroes_universal else (0.30, 0.34, 0.40),
+            textcolor=(1.0, 1.0, 1.0),
+            enable_sound=True,
+            selectable=False,
+            on_activate_call=_hero_toggle_universal,
+        )
         switch_btn = None
         if show_switcher:
-            sw = min(210.0, tray_w * 0.34)
+            sx = ux + 148.0 + b_gap
+            sw = min(146.0, max(96.0, tray_w - sx - 86.0))
             switch_btn = bui.buttonwidget(
                 parent=root,
                 button_type='square',
-                position=((tray_w - sw) * 0.5, header_y - 13.0),
-                size=(sw, 26.0),
-                label=f'Клик для: {target.getname()}',
-                text_scale=0.62,
+                position=(sx, header_y - 14.0),
+                size=(sw, 28.0),
+                label=f'Для: {target_name}',
+                text_scale=0.50,
                 color=(0.30, 0.38, 0.48),
                 textcolor=(0.94, 0.97, 1.0),
                 enable_sound=True,
                 selectable=False,
-                on_activate_call=bui.CallStrict(
-                    _hero_pick_cycle_target, game_ref
-                ),
+                on_activate_call=_hero_cycle_target,
             )
         timer_txt = bui.textwidget(
             parent=root,
-            text=f'{secs} сек',
+            text=f'{secs} сек' if secs > 0 else '',
             position=(tray_w - pad_x - 4.0, header_y),
             size=(0.0, 0.0),
-            scale=0.86,
+            scale=0.76,
             h_align='right',
             v_align='center',
-            color=((1.0, 0.88, 0.36, 1.0) if secs > 3
-                   else (1.0, 0.42, 0.32, 1.0)),
+            color=(
+                (1.0, 0.88, 0.36, 1.0)
+                if secs > 3
+                else (1.0, 0.42, 0.32, 1.0)
+            ),
             shadow=0.7,
             flatness=0.5,
         )
-        spec_sel = _hero_arena_spec(target.pick_id)
+        tip = (
+            _hero_tip_line(target_pick)
+            if _heroes_enabled
+            else 'Режим бойцов выключен. Нажмите «Бойцы: ВЫКЛ», чтобы включить.'
+        )
         tip_txt = bui.textwidget(
             parent=root,
-            text=_hero_arena_tip_line(spec_sel, target.pick_id),
+            text=tip,
             position=(tray_w * 0.5, tip_y),
             size=(0.0, 0.0),
-            scale=0.58,
+            scale=0.56,
             maxwidth=tray_w - 2.0 * pad_x,
             h_align='center',
             v_align='center',
@@ -12198,7 +11328,6 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
             flatness=0.6,
         )
 
-        # Загрузка текстур портретов как в characterpicker.py.
         spazappearance = None
         mask_texture = None
         try:
@@ -12224,17 +11353,12 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
         for i, hid in enumerate(choices):
             cx = start_x + i * (card_w + gap)
             cy = row_cards_y
-            spec = _hero_arena_spec(hid)
+            spec = _hero_ui_spec(hid)
             hcol = _hero_rgb(spec.get('color'), (0.68, 0.68, 0.74))
             hhi = _hero_rgb(spec.get('highlight'), (1.0, 1.0, 1.0))
-            name = _hero_arena_name(spec, hid)
-            selected = hid == target.pick_id
-            if selected and target.ready:
-                fcol = (0.24, 0.92, 0.38)
-            elif selected:
-                fcol = (1.0, 0.84, 0.20)
-            else:
-                fcol = (0.14, 0.19, 0.25)
+            name = str(spec.get('name') or hid)
+            selected = _heroes_enabled and hid == target_pick
+            fcol = (1.0, 0.84, 0.20) if selected else (0.14, 0.19, 0.25)
 
             frame = bui.buttonwidget(
                 parent=root,
@@ -12250,9 +11374,13 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
 
             icon_tex = None
             tint_tex = None
-            if hid != _HERO_RANDOM_ID and spazappearance is not None and classic is not None:
+            if (
+                hid != _HERO_RANDOM_ID
+                and spazappearance is not None
+                and classic is not None
+            ):
                 try:
-                    char_key = _hero_arena_char(spec)
+                    char_key = _hero_appearance(spec)
                     app = classic.spaz_appearances.get(char_key)
                     if app is None:
                         app = classic.spaz_appearances.get('Spaz')
@@ -12270,16 +11398,18 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
                     position=(cx, cy),
                     size=(card_w, card_h),
                     label='?',
-                    text_scale=1.85,
+                    text_scale=1.80,
                     color=(0.66, 0.38, 0.16),
                     textcolor=(1.0, 0.95, 0.72),
                     enable_sound=True,
                     selectable=False,
-                    on_activate_call=bui.CallStrict(
-                        _hero_pick_card_click, game_ref, hid
-                    ),
+                    on_activate_call=bui.CallStrict(_hero_card_click, hid),
                 )
-            elif icon_tex is not None and tint_tex is not None and mask_texture is not None:
+            elif (
+                icon_tex is not None
+                and tint_tex is not None
+                and mask_texture is not None
+            ):
                 bui.buttonwidget(
                     parent=root,
                     button_type='square',
@@ -12294,9 +11424,7 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
                     tint2_color=hhi,
                     enable_sound=True,
                     selectable=False,
-                    on_activate_call=bui.CallStrict(
-                        _hero_pick_card_click, game_ref, hid
-                    ),
+                    on_activate_call=bui.CallStrict(_hero_card_click, hid),
                 )
             else:
                 bui.buttonwidget(
@@ -12305,73 +11433,98 @@ def _hero_pick_ensure_ui(game: HeroArenaGame) -> None:
                     position=(cx, cy),
                     size=(card_w, card_h),
                     label=name[:2].upper(),
-                    text_scale=1.1,
+                    text_scale=1.05,
                     color=hcol,
                     textcolor=(1.0, 1.0, 1.0),
                     enable_sound=True,
                     selectable=False,
-                    on_activate_call=bui.CallStrict(
-                        _hero_pick_card_click, game_ref, hid
-                    ),
+                    on_activate_call=bui.CallStrict(_hero_card_click, hid),
                 )
 
             lbl = bui.textwidget(
                 parent=root,
                 text=name,
-                position=(cx + card_w * 0.5, cy - 13.0),
+                position=(cx + card_w * 0.5, cy - 15.0),
                 size=(0.0, 0.0),
-                scale=0.56,
+                scale=0.54,
                 maxwidth=card_w + 4.0,
                 h_align='center',
                 v_align='center',
-                color=((1.0, 0.94, 0.52, 1.0) if selected
-                       else (0.86, 0.90, 0.95, 0.92)),
+                color=(
+                    (1.0, 0.94, 0.52, 1.0)
+                    if selected
+                    else (0.86, 0.90, 0.95, 0.92)
+                ),
                 shadow=0.5,
                 flatness=0.6,
             )
             card_labels.append(lbl)
 
-        rw = min(220.0, tray_w - 2.0 * pad_x)
+        rw = min(210.0, tray_w - 2.0 * pad_x)
         ready_btn = bui.buttonwidget(
             parent=root,
             button_type='square',
             position=((tray_w - rw) * 0.5, 10.0),
-            size=(rw, 40.0),
-            label='ВЫБРАНО' if target.ready else 'ГОТОВ',
-            text_scale=0.92,
-            color=(0.14, 0.48, 0.56) if target.ready else (0.22, 0.68, 0.28),
-            textcolor=(0.92, 1.0, 0.96) if target.ready else (1.0, 1.0, 1.0),
+            size=(rw, 38.0),
+            label='ГОТОВ',
+            text_scale=0.88,
+            color=(0.22, 0.68, 0.28),
+            textcolor=(1.0, 1.0, 1.0),
             enable_sound=True,
             selectable=False,
-            on_activate_call=bui.CallStrict(_hero_pick_toggle_ready, game_ref),
+            on_activate_call=_hero_close_panel,
         )
 
         st['root'] = root
         st['vsize'] = vsize
-        st['game_ref'] = game_ref
+        st['act_ref'] = weakref.ref(act)
         st['choices'] = list(choices)
-        st['target_ref'] = weakref.ref(target)
-        st['rev'] = game._pick_ui_rev
+        st['rev'] = _hero_panel_rev
         st['last_sec'] = secs
         st['show_switcher'] = show_switcher
         st['timer_txt'] = timer_txt
         st['tip_txt'] = tip_txt
+        st['heroes_btn'] = heroes_btn
+        st['univ_btn'] = univ_btn
         st['switch_btn'] = switch_btn
         st['ready_btn'] = ready_btn
         st['card_frames'] = card_frames
         st['card_labels'] = card_labels
     except Exception:
-        _hero_pick_destroy_ui()
+        _hero_destroy_panel()
 
 
 def _hero_pick_ui_tick() -> None:
-    """Вызывается из _map_lock_tick(): показывает или прячет панель выбора."""
+    """Вызывается из _map_lock_tick() в контексте приложения (без bs.time!)."""
+    global _hero_panel_open, _hero_panel_auto_close_at, _hero_panel_rev
+    _hero_load_prefs()
     act = _foreground_match_activity()
-    if (act is None or not isinstance(act, HeroArenaGame)
-            or act.expired or act._phase != 'pick'):
-        _hero_pick_destroy_ui()
+    if not _hero_activity_supports_heroes(act):
+        _hero_panel_open = False
+        _hero_panel_auto_close_at = 0.0
+        _hero_destroy_btn()
+        _hero_destroy_panel()
         return
-    _hero_pick_ensure_ui(act)
+    # Hide corner toggle in BallGame; show in all regular/custom modes.
+    if act not in _hero_panel_seen_acts:
+        _hero_panel_seen_acts.add(act)
+        if _heroes_enabled and _hero_local_players(act):
+            _hero_panel_open = True
+            _hero_panel_auto_close_at = babase.apptime() + _HERO_AUTO_HIDE_SEC
+            _hero_panel_rev += 1
+    _hero_ensure_btn(act)
+    if _hero_panel_open:
+        if (
+            _hero_panel_auto_close_at > 0.0
+            and babase.apptime() >= _hero_panel_auto_close_at
+        ):
+            _hero_panel_open = False
+            _hero_panel_auto_close_at = 0.0
+            _hero_destroy_panel()
+            return
+        _hero_ensure_panel(act)
+    else:
+        _hero_destroy_panel()
 
 
 # ba_meta export babase.Plugin
@@ -12396,6 +11549,7 @@ class BSMPlugin(babase.Plugin):
         global _orig_set_land_mine_count, _orig_curse_explode
         global _orig_jump_press, _orig_punch_press, _orig_bomb_press
         global _orig_on_move, _orig_on_move_up_down, _orig_on_move_left_right
+        global _orig_spawn_player_spaz
         _orig_init = Spaz.__init__
         _orig_handlemessage = Spaz.handlemessage
         _orig_pickup_press = Spaz.on_pickup_press
@@ -12441,9 +11595,14 @@ class BSMPlugin(babase.Plugin):
             Spaz.on_move_up_down = _patched_on_move_up_down
         if _orig_on_move_left_right is not None:
             Spaz.on_move_left_right = _patched_on_move_left_right
+        if not getattr(bs.GameActivity, '_bsm_spawn_patched', False):
+            _orig_spawn_player_spaz = bs.GameActivity.spawn_player_spaz
+            bs.GameActivity.spawn_player_spaz = _patched_spawn_player_spaz
+            bs.GameActivity._bsm_spawn_patched = True  # type: ignore[attr-defined]
         _register_ball_game()
 
     def on_app_running(self) -> None:
+        _hero_load_prefs()
         _start_map_lock()
         threading.Thread(target=_check_for_updates, daemon=True).start()
 
@@ -13310,12 +12469,17 @@ def _register_ball_game() -> None:
         exports = babase.app.meta.scanresults.exports.setdefault(
             'bascenev1.GameActivity', [])
         # Stale registrations by the old split mods, if any.
-        for stale in ('bsm_boosters.BallGame', 'boosters.BallGame'):
+        for stale in (
+            'bsm_boosters.BallGame',
+            'boosters.BallGame',
+            f'{__name__}.HeroArenaGame',
+            'bsm.HeroArenaGame',
+            'bsm_builtin.HeroArenaGame',
+        ):
             while stale in exports:
                 exports.remove(stale)
-        for _gname in ('BallGame', 'HeroArenaGame'):
-            path = f'{__name__}.{_gname}'
-            if path not in exports:
-                exports.append(path)
+        path = f'{__name__}.BallGame'
+        if path not in exports:
+            exports.append(path)
     except Exception:
         logging.exception('BSM: could not add the ball game')
