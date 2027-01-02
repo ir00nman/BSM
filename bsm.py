@@ -43,8 +43,10 @@ BombSquad 1.8.x. Один мод: щит, усилители, 35 встроен�
 Режим «Мячик» (в списке игр, карта «BSM Арена»): мяч летит по кругу,
 отбивай кулаком; пропустил — минус жизнь.
 
-Усиленный бросок: с зарядом щита бросок врага, ящика или бомбы
-запускает цель как снаряд и сбивает остальных по пути.
+Усиленный бросок: с зарядом щита усиливает твой реальный бросок врага,
+ящика или бомбы (чем сильнее раскрутил и больше заряд, тем дальше летит;
+не отбивается об невидимые борты карты). Парируется щитом (отражает
+обратно), ударом кулака (отбивает) или поимкой кнопкой «Схватить».
 
 Работает и на «Счастливых мыслях»: направления и расстояния считаются в 3D.
 Мод нужен только хосту: в сетевой игре всё считается на сервере.
@@ -90,7 +92,7 @@ if TYPE_CHECKING:
     from typing import Any, Sequence
 
 # Версия для автообновления BSM (сверяется с GitHub, ветка main).
-BSM_VERSION = '4.8'
+BSM_VERSION = '4.9'
 AUDIO_VERSION = '3.2'
 MESH_VERSION = '1.0'
 
@@ -7686,6 +7688,10 @@ def _patched_handlemessage(self: Spaz, msg: Any) -> Any:
             _deflect_shell(self, bomb)
             return None
 
+        # Bat back a super-thrown enemy, box, or bomb with a punch.
+        if fresh and _st_try_punch_parry(self, hit):
+            return None
+
         # Kicking our own charged mine (before it arms): the big minefield.
         if (
             bomb is not None
@@ -7745,6 +7751,8 @@ def _patched_handlemessage(self: Spaz, msg: Any) -> Any:
                 _ice_punch(hit)
             return result
 
+    if isinstance(msg, bs.PickedUpMessage) and self.node:
+        _st_try_catch(self.node, getattr(msg, 'node', None))
     if isinstance(msg, bs.DieMessage) and self._bst_ice_nodes:
         _end_ice_fists(self)
     if isinstance(msg, bs.DieMessage):
@@ -7812,6 +7820,8 @@ def _patched_set_land_mine_count(self: Spaz, count: int) -> None:
 
 
 def _patched_bomb_handlemessage(self: Bomb, msg: Any) -> Any:
+    if isinstance(msg, bs.PickedUpMessage) and self.node:
+        _st_try_catch(self.node, getattr(msg, 'node', None))
     if isinstance(msg, (bs.DieMessage, ExplodeMessage)):
         h = getattr(self, '_bst_homing', None)
         if h is not None and h.get('panda') is not None:
@@ -8589,11 +8599,57 @@ def _start_map_lock() -> None:
 
 # -------------------------- Усиленный бросок ------------------------------
 
-SUPER_THROW_MAX_TIME = 1.25
-SUPER_THROW_BASE_SPEED = 20.0
-SUPER_THROW_MAX_SPEED = 44.0
-SUPER_THROW_BASE_DMG = 320.0
-SUPER_THROW_CHARGE_DMG = 0.30
+SUPER_THROW_BASE_MULT = 1.0
+SUPER_THROW_MULT_PER_LEVEL = 0.45  # 100% -> 1.45x, 200% -> 1.90x, 300% -> 2.35x
+SUPER_THROW_BASE_CAP = 18.0  # 100% -> 22.5, 200% -> 27.0, 300% -> 31.5 m/s
+SUPER_THROW_CAP_PER_LEVEL = 4.5
+SUPER_THROW_MIN_BASE = 9.0  # Weak standing throw still gets a clean boost.
+SUPER_THROW_MIN_PER_LEVEL = 2.5
+SUPER_THROW_BASE_DMG = 280.0
+SUPER_THROW_CHARGE_DMG = 0.16
+
+
+def _st_list(act: Any = None) -> list[dict[str, Any]]:
+    if act is None:
+        act = bs.getactivity(doraise=False)
+    if act is None:
+        return []
+    lst = act.customdata.get('bsm_super_throws')
+    if lst is None:
+        lst = []
+        act.customdata['bsm_super_throws'] = lst
+    return lst
+
+
+def _st_flight_mat(act: Any) -> bs.Material | None:
+    if act is None:
+        return None
+    gs = _gstate(act)
+    mat = gs.get('st_flight_mat')
+    if mat is not None:
+        return mat
+    try:
+        shared = SharedObjects.get()
+        mat = bs.Material()
+        # Let super-thrown objects sail past invisible map railing bumpers
+        # without bouncing wildly back into the arena.
+        mat.add_actions(
+            conditions=('they_have_material', shared.railing_material),
+            actions=(
+                ('modify_part_collision', 'collide', False),
+                ('modify_part_collision', 'physical', False),
+            ),
+        )
+        mat.add_actions(
+            conditions=('they_have_material', shared.footing_material),
+            actions=(
+                ('modify_part_collision', 'friction', 0.0),
+            ),
+        )
+        gs['st_flight_mat'] = mat
+        return mat
+    except Exception:
+        return None
 
 
 def _st_same_team(
@@ -8635,50 +8691,212 @@ def _st_push(
     )
 
 
-def _st_apply_launch(
-    held: bs.Node,
+def _st_set_velocity(
+    node: bs.Node,
     h_type: str,
-    aim: Sequence[float],
-    speed: float,
-    lift_y: float,
-    charge: float,
-    with_knockout: bool = True,
+    target_vel: tuple[float, float, float],
 ) -> None:
-    if not held:
+    # Apply clean target velocity without stun/KO or ODE-breaking spikes.
+    if not node:
         return
-    level = max(0.0, min(3.0, charge / 1000.0))
-    hpos = held.position_center if h_type == 'spaz' else held.position
     if h_type in ('bomb', 'prop'):
         try:
-            held.velocity = (aim[0] * speed, lift_y, aim[2] * speed)
-        except Exception:
-            _st_push(held, hpos, (aim[0], 0.24, aim[2]), 1200.0 + 900.0 * level, speed * 12.0)
-        return
-    # Enemy spaz: knockout first so standing legs don't brake the flight.
-    if with_knockout:
-        try:
-            held.handlemessage('knockout', 600.0 + 500.0 * level)
+            node.velocity = target_vel
+            return
         except Exception:
             pass
-    mag = 1600.0 + 1800.0 * level  # 100% -> 3400, 200% -> 5200, 300% -> 7000
-    vel_mag = 180.0 + 180.0 * level  # 100% -> 360, 200% -> 540, 300% -> 720
-    lift = max(0.18, min(0.32, lift_y / max(speed, 1.0) + 0.06))
-    held.handlemessage(
-        'impulse',
-        hpos[0],
-        hpos[1],
-        hpos[2],
-        aim[0] * speed,
-        lift_y,
-        aim[2] * speed,
-        mag,
-        vel_mag,
+    try:
+        cur = node.velocity
+        dv = (
+            target_vel[0] - float(cur[0]),
+            target_vel[1] - float(cur[1]),
+            target_vel[2] - float(cur[2]),
+        )
+    except Exception:
+        dv = target_vel
+    dlen = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
+    if dlen < 0.05:
+        return
+    pos = node.position_center if h_type == 'spaz' else node.position
+    # Pure velocity-change impulse (magnitude=0) keeps flight natural and stable.
+    _st_push(
+        node,
+        pos,
+        (dv[0] / dlen, dv[1] / dlen, dv[2] / dlen),
         0.0,
-        0,
-        aim[0],
-        lift,
-        aim[2],
+        min(420.0, dlen * 18.0),
     )
+
+
+def _st_find_active(node: bs.Node | None) -> dict[str, Any] | None:
+    if not node:
+        return None
+    for st in _st_list():
+        if st.get('active') and st.get('held') == node:
+            return st
+    return None
+
+
+def _st_restore_physics(st: dict[str, Any]) -> None:
+    if st.get('restored'):
+        return
+    st['restored'] = True
+    held = st.get('held')
+    mat = st.get('flight_mat')
+    pmat = st.get('player_mat')
+    if held:
+        try:
+            cur_mats = tuple(held.materials)
+            if mat is not None:
+                cur_mats = tuple(m for m in cur_mats if m != mat)
+            if st.get('removed_player_mat') and pmat is not None and pmat not in cur_mats:
+                cur_mats = cur_mats + (pmat,)
+            held.materials = cur_mats
+        except Exception:
+            pass
+        if st.get('h_type') == 'spaz':
+            try:
+                cur_rmats = tuple(held.roller_materials)
+                if mat is not None:
+                    cur_rmats = tuple(m for m in cur_rmats if m != mat)
+                if st.get('removed_roller_player_mat') and pmat is not None and pmat not in cur_rmats:
+                    cur_rmats = cur_rmats + (pmat,)
+                held.roller_materials = cur_rmats
+            except Exception:
+                pass
+        orig_g = st.get('orig_gravity')
+        if orig_g is not None:
+            try:
+                held.gravity_scale = orig_g
+            except Exception:
+                pass
+
+
+def _st_stop(st: dict[str, Any]) -> None:
+    if not st.get('active'):
+        return
+    st['active'] = False
+    _st_restore_physics(st)
+    _safe_del(st.get('tlight'))
+    st['tlight'] = None
+    timer = st.get('timer')
+    if timer is not None:
+        _FX_TIMERS.discard(timer)
+        st['timer'] = None
+    try:
+        lst = _st_list(st.get('act_ref')() if st.get('act_ref') else None)
+        if st in lst:
+            lst.remove(st)
+    except Exception:
+        pass
+
+
+def _st_redirect(
+    st: dict[str, Any],
+    defender: Spaz,
+    speed_mult: float,
+    label: str,
+    sound: str,
+    toward_owner: bool = True,
+) -> None:
+    # Reflect or bat back a flying super-thrown object.
+    held = st.get('held')
+    dnode = defender.node
+    if not st.get('active') or not held or not dnode:
+        return
+    prev_owner = st.get('owner')
+    h_type = st['h_type']
+    pos = held.position_center if h_type == 'spaz' else held.position
+    heading: tuple[float, float, float] | None = None
+    stick = math.hypot(
+        float(getattr(defender, '_bst_stick_lr', 0.0)),
+        float(getattr(defender, '_bst_stick_ud', 0.0)),
+    )
+    if not toward_owner or stick >= 0.25:
+        heading = _aim_dir(defender)
+    elif prev_owner and prev_owner != dnode:
+        ps = prev_owner.getdelegate(Spaz)
+        if ps is not None and ps.is_alive():
+            vec, dlen = _norm([
+                prev_owner.position_center[k] - pos[k] for k in range(3)
+            ])
+            if dlen > 1e-3:
+                heading = (vec[0], 0.0, vec[2])
+    if heading is None:
+        heading, _ = _norm((-st['aim'][0], 0.0, -st['aim'][2]))
+    flat, flen = _norm((heading[0], 0.0, heading[2]))
+    if flen < 1e-4:
+        flat = (1.0, 0.0, 0.0)
+
+    new_spd = min(SUPER_THROW_BASE_CAP + 3.0 * SUPER_THROW_CAP_PER_LEVEL + 3.0, max(14.0, st['speed'] * speed_mult))
+    new_vy = max(2.2, min(6.5, float(st['lift_y'])))
+    st['speed'] = new_spd
+    st['aim'] = flat
+    st['lift_y'] = new_vy
+    st['owner'] = dnode
+    st['owner_team'] = _team(defender)
+    st['source'] = defender.source_player
+    st['hit_nodes'] = {dnode, held}
+    st['time'] = 0.0
+    st['max_time'] = min(1.0, float(st['max_time']) + 0.15)
+    st['parry_cd'] = bs.time() + 0.14
+    st['col'] = _bright(_color(defender), 1.0)
+    _st_set_velocity(held, h_type, (flat[0] * new_spd, new_vy, flat[2] * new_spd))
+    if h_type == 'bomb':
+        bmb = held.getdelegate(Bomb)
+        if bmb is not None:
+            bmb.owner = dnode
+            if defender.source_player is not None:
+                bmb._source_player = defender.source_player  # type: ignore[attr-defined]
+    col = st['col']
+    _snd(sound, 0.95, pos)
+    _flash(pos, col, 0.52, 0.85, 0.90, 0.16)
+    _ring(dnode.position, col, 2.3, 0.24, peak_opacity=0.52)
+    bs.emitfx(
+        position=pos,
+        velocity=(flat[0] * 9.0, 2.5, flat[2] * 9.0),
+        count=18,
+        scale=0.72,
+        spread=0.32,
+        chunk_type='spark',
+    )
+    _popup_text(label, dnode.position, col, big=True)
+
+
+def _st_try_punch_parry(spaz: Spaz, hit: bs.Node | None) -> bool:
+    st = _st_find_active(hit)
+    if st is None or not spaz.node:
+        return False
+    if st.get('owner') == spaz.node:
+        return False
+    if bs.time() < float(st.get('parry_cd', 0.0)):
+        return False
+    spaz._punched_nodes.add(hit)
+    _st_redirect(
+        st,
+        spaz,
+        speed_mult=1.15,
+        label='ОТБИТО!',
+        sound='bsm_pingpong_hit',
+        toward_owner=True,
+    )
+    return True
+
+
+def _st_try_catch(node: bs.Node | None, picker: bs.Node | None) -> bool:
+    st = _st_find_active(node)
+    if st is None or not picker:
+        return False
+    if st.get('owner') == picker:
+        return False
+    sp = picker.getdelegate(Spaz)
+    pos = picker.position
+    col = _bright(_color(sp), 1.0) if sp is not None else (0.95, 0.92, 0.45)
+    _st_stop(st)
+    _snd('swip2', 0.85, pos)
+    _ring(pos, col, 1.8, 0.20, peak_opacity=0.48)
+    _popup_text('ПОЙМАЛ!', pos, col)
+    return True
 
 
 def _super_throw_launch(
@@ -8692,82 +8910,115 @@ def _super_throw_launch(
     owner_node = spaz.node
     owner_team = _team(spaz)
     source = spaz.source_player
-    live_aim = _aim_dir(spaz)
-    stick_len = math.hypot(
-        float(getattr(spaz, '_bst_stick_lr', 0.0)),
-        float(getattr(spaz, '_bst_stick_ud', 0.0)),
-    )
-    if stick_len >= 0.15:
-        aim = live_aim
-    elif saved_aim is not None:
-        aim = (float(saved_aim[0]), 0.0, float(saved_aim[2]))
-    else:
-        aim = live_aim
-    aim, alen = _norm((aim[0], 0.0, aim[2]))
-    if alen < 1e-4:
-        aim = (1.0, 0.0, 0.0)
-
-    level = max(0.0, min(3.0, charge / 1000.0))
-    speed = min(
-        SUPER_THROW_MAX_SPEED,
-        SUPER_THROW_BASE_SPEED + 8.0 * level,  # 100% -> 28, 200% -> 36, 300% -> 44
-    )
-    lift_y = 4.6 + 1.1 * level  # 100% -> 5.7, 300% -> 7.9 (flat rocket arc)
     h_type = held.getnodetype()
     hpos = held.position_center if h_type == 'spaz' else held.position
+
+    try:
+        v0 = tuple(float(c) for c in held.velocity)
+    except Exception:
+        v0 = (0.0, 0.0, 0.0)
+    flat_v0, flat_spd = _norm((v0[0], 0.0, v0[2]))
+
+    if flat_spd >= 1.5:
+        aim = flat_v0
+    else:
+        live_aim = _aim_dir(spaz)
+        if saved_aim is not None and math.hypot(
+            float(getattr(spaz, '_bst_stick_lr', 0.0)),
+            float(getattr(spaz, '_bst_stick_ud', 0.0)),
+        ) < 0.15:
+            aim = (float(saved_aim[0]), 0.0, float(saved_aim[2]))
+        else:
+            aim = live_aim
+        aim, alen = _norm((aim[0], 0.0, aim[2]))
+        if alen < 1e-4:
+            aim = (1.0, 0.0, 0.0)
+
+    level = max(0.0, min(3.0, charge / 1000.0))
+    mult = SUPER_THROW_BASE_MULT + SUPER_THROW_MULT_PER_LEVEL * level
+    cap = SUPER_THROW_BASE_CAP + SUPER_THROW_CAP_PER_LEVEL * level
+    min_spd = SUPER_THROW_MIN_BASE + SUPER_THROW_MIN_PER_LEVEL * level
+    # Scale strictly off the player's actual throw speed (spin / run / jump).
+    speed = min(cap, max(min_spd, flat_spd * mult))
+    # Preserve real vertical jump/throw arc without sky-rocketing.
+    lift_y = max(1.8, min(9.5, v0[1] * (1.0 + 0.15 * level) if v0[1] > 0.5 else 2.6 + 0.7 * level))
+    duration = 0.55 + 0.15 * level  # 100% -> 0.70s, 300% -> 1.00s
+
     _unleash(held)
 
-    _st_apply_launch(held, h_type, aim, speed, lift_y, charge, with_knockout=True)
-    # Reinforce 1 frame later so vanilla throw velocity on the release tick
-    # (especially from a jump) never overwrites our super-throw speed.
-    def _reinforce() -> None:
-        if held and (h_type != 'spaz' or (
-            held.getdelegate(Spaz) is not None and held.getdelegate(Spaz).is_alive()
-        )):
-            _st_apply_launch(
-                held, h_type, aim, speed, lift_y * 0.9, charge, with_knockout=False
-            )
-    bs.timer(0.025, _reinforce)
+    act = bs.getactivity(doraise=False)
+    flight_mat = _st_flight_mat(act)
+    player_mat: bs.Material | None = None
+    try:
+        player_mat = SharedObjects.get().player_material
+    except Exception:
+        player_mat = None
+    removed_player_mat = False
+    removed_roller_player_mat = False
+    # Remove player_material during flight so map railing_material (which
+    # only collides with player_material) lets the target fly past bumpers
+    # deterministically, then restore it when flight ends.
+    if flight_mat is not None or player_mat is not None:
+        try:
+            mats = tuple(getattr(held, 'materials', ()))
+            if player_mat is not None and player_mat in mats:
+                mats = tuple(m for m in mats if m != player_mat)
+                removed_player_mat = True
+            if flight_mat is not None and flight_mat not in mats:
+                mats = mats + (flight_mat,)
+            held.materials = mats
+        except Exception:
+            pass
+        if h_type == 'spaz':
+            try:
+                rmats = tuple(getattr(held, 'roller_materials', ()))
+                if player_mat is not None and player_mat in rmats:
+                    rmats = tuple(m for m in rmats if m != player_mat)
+                    removed_roller_player_mat = True
+                if flight_mat is not None and flight_mat not in rmats:
+                    rmats = rmats + (flight_mat,)
+                held.roller_materials = rmats
+            except Exception:
+                pass
+    orig_gravity: float | None = None
+    try:
+        orig_gravity = float(held.gravity_scale)
+        held.gravity_scale = max(0.38, 0.78 - 0.13 * level)
+    except Exception:
+        orig_gravity = None
+
+    _st_set_velocity(held, h_type, (aim[0] * speed, lift_y, aim[2] * speed))
 
     is_ultra = level >= 2.0
     is_mega = level >= 2.95
     col = (1.0, 0.78, 0.18) if is_mega else _bright(_color(spaz), 1.0)
     snd_name = 'bsm_punch_ultra' if is_ultra else 'bsm_punch_heavy'
-    _snd(snd_name, 1.0, hpos)
-    _flash(hpos, col, 0.65 if is_mega else 0.52, 1.0 if is_mega else 0.85, 1.05, 0.20)
-    _dark_ring(owner_node.position, tuple(c * 0.42 for c in col), 2.8 + 0.9 * level, 0.30, peak_opacity=0.62)
-    _ring(owner_node.position, col, 2.5 + 0.8 * level, 0.26, peak_opacity=0.50)
-    if is_ultra:
-        _ring(owner_node.position, (1.0, 0.95, 0.72), 3.6 + 0.8 * level, 0.34, delay=0.05, peak_opacity=0.45)
-        try:
-            bs.emitfx(position=hpos, emit_type='distortion', spread=1.4 + 0.4 * level)
-        except Exception:
-            pass
-    if is_mega and IMPACT_FRAME:
-        _impact_frame(0.11)
-    _shake(0.75 + 0.35 * level)
+    _snd(snd_name, 0.92, hpos)
+    _flash(hpos, col, 0.52, 0.85, 0.90, 0.16)
+    _dark_ring(owner_node.position, tuple(c * 0.42 for c in col), 2.4 + 0.5 * level, 0.26, peak_opacity=0.58)
+    _ring(owner_node.position, col, 2.1 + 0.4 * level, 0.22, peak_opacity=0.46)
+    _shake(0.35 + 0.20 * level)
     bs.emitfx(
         position=hpos,
-        velocity=(aim[0] * (12.0 + 4.0 * level), 2.8, aim[2] * (12.0 + 4.0 * level)),
-        count=int(18 + 14 * level),
-        scale=0.78 + 0.10 * level,
-        spread=0.35,
+        velocity=(aim[0] * 10.0, 2.2, aim[2] * 10.0),
+        count=int(14 + 8 * level),
+        scale=0.68 + 0.08 * level,
+        spread=0.30,
         chunk_type='spark',
     )
     if is_mega:
-        label = 'МЕГА-БРОСОК 300%!'
+        label = 'МЕГА-БРОСОК!'
     elif is_ultra:
         label = 'УЛЬТРА-БРОСОК!'
     else:
         label = 'СУПЕР-БРОСОК!'
-    _popup_text(label, owner_node.position, col, big=True)
+    _popup_text(label, owner_node.position, col, big=is_ultra)
 
     damage = SUPER_THROW_BASE_DMG + SUPER_THROW_CHARGE_DMG * charge
-    bowl_mag = 950.0 + 480.0 * level  # 300% -> 2390
-    bowl_vel = 90.0 + 45.0 * level  # 300% -> 225
-    hit_r_spaz = 1.35 + 0.17 * level  # 300% -> 1.86
-    hit_r_prop = 1.20 + 0.14 * level  # 300% -> 1.62
-    act = bs.getactivity(doraise=False)
+    bowl_mag = 650.0 + 260.0 * level
+    bowl_vel = 62.0 + 26.0 * level
+    hit_r_spaz = 1.25 + 0.10 * level
+    hit_r_prop = 1.15 + 0.08 * level
     act_ref = weakref.ref(act) if act is not None else None
     tlight: bs.Node | None = None
     try:
@@ -8776,11 +9027,11 @@ def _super_throw_launch(
             owner=held,
             attrs={
                 'color': _clamp_hdr(col, 1.0),
-                'radius': 0.38 + 0.08 * level,
-                'intensity': 0.45 + 0.08 * level,
+                'radius': 0.34,
+                'intensity': 0.40,
                 'height_attenuated': False,
                 'lights_volumes': True,
-                'volume_intensity_scale': 0.42,
+                'volume_intensity_scale': 0.38,
             },
         )
         attr = 'position_center' if h_type == 'spaz' else 'position'
@@ -8788,44 +9039,75 @@ def _super_throw_launch(
     except Exception:
         tlight = None
 
-    hit_nodes: set[bs.Node] = {owner_node, held}
-    state = {'time': 0.0, 'tick': 0}
-    holder: list[bs.Timer] = []
-
-    def _stop() -> None:
-        _safe_del(tlight)
-        if holder:
-            _FX_TIMERS.discard(holder[0])
+    st: dict[str, Any] = {
+        'active': True,
+        'restored': False,
+        'held': held,
+        'h_type': h_type,
+        'owner': owner_node,
+        'owner_team': owner_team,
+        'source': source,
+        'aim': aim,
+        'speed': speed,
+        'lift_y': lift_y,
+        'col': col,
+        'charge': charge,
+        'flight_mat': flight_mat,
+        'player_mat': player_mat,
+        'removed_player_mat': removed_player_mat,
+        'removed_roller_player_mat': removed_roller_player_mat,
+        'orig_gravity': orig_gravity,
+        'hit_nodes': {owner_node, held},
+        'time': 0.0,
+        'max_time': duration,
+        'tick': 0,
+        'parry_cd': 0.0,
+        'act_ref': act_ref,
+        'tlight': tlight,
+        'timer': None,
+    }
+    _st_list(act).append(st)
 
     def _step() -> None:
         try:
+            if not st.get('active'):
+                return
             cur_act = bs.getactivity(doraise=False)
             if act_ref is not None and cur_act is not act_ref():
-                _stop()
+                _st_stop(st)
                 return
-            state['time'] += _TICK
-            state['tick'] += 1
-            if not held or state['time'] > SUPER_THROW_MAX_TIME:
-                _stop()
+            st['time'] += _TICK
+            st['tick'] += 1
+            cur_held = st['held']
+            if not cur_held or st['time'] > st['max_time']:
+                _st_stop(st)
                 return
             if h_type == 'spaz':
-                hsp = held.getdelegate(Spaz)
+                hsp = cur_held.getdelegate(Spaz)
                 if hsp is None or not hsp.is_alive():
-                    _stop()
+                    _st_stop(st)
                     return
-                pos = held.position_center
+                pos = cur_held.position_center
             else:
-                pos = held.position
+                pos = cur_held.position
+
+            # Detect catch even on prop/crates (where no Spaz/Bomb message fires).
+            for fnode in _live_fighters():
+                if fnode == st['owner']:
+                    continue
+                if getattr(fnode, 'hold_node', None) == cur_held:
+                    _st_try_catch(cur_held, fnode)
+                    return
 
             bs.emitfx(
                 position=pos,
-                velocity=(0.0, 0.8, 0.0),
-                count=3 if is_ultra else 2,
-                scale=0.66 if is_ultra else 0.58,
-                spread=0.20,
+                velocity=(0.0, 0.7, 0.0),
+                count=2,
+                scale=0.58,
+                spread=0.18,
                 chunk_type='spark',
             )
-            if state['tick'] % (2 if is_ultra else 3) == 0:
+            if st['tick'] % 3 == 0:
                 bs.emitfx(
                     position=pos,
                     count=1,
@@ -8833,7 +9115,11 @@ def _super_throw_launch(
                     tendril_type='thin_smoke',
                 )
 
-            owner_spaz = owner_node.getdelegate(Spaz) if owner_node else None
+            cur_owner = st['owner']
+            owner_spaz = cur_owner.getdelegate(Spaz) if cur_owner else None
+            hit_nodes = st['hit_nodes']
+            cur_col = st['col']
+            cur_aim = st['aim']
             for other in bs.getnodes():
                 if not other or other in hit_nodes:
                     continue
@@ -8847,24 +9133,40 @@ def _super_throw_launch(
                     continue
                 hit_nodes.add(other)
                 if dist < 1e-3:
-                    away = aim
-                push_dir = (away[0], max(0.32, away[1]), away[2])
+                    away = cur_aim
+                push_dir = (away[0], max(0.30, away[1]), away[2])
                 if otype == 'spaz':
                     osp = other.getdelegate(Spaz)
                     if osp is None or not osp.is_alive():
                         continue
-                    if _st_same_team(owner_spaz, owner_team, osp):
+                    if _st_same_team(owner_spaz, st['owner_team'], osp):
                         continue
                     if (
+                        getattr(osp, '_ab_active', False)
+                        and not getattr(other, 'invincible', False)
+                        and bs.time() >= float(st.get('parry_cd', 0.0))
+                    ):
+                        # Parry shield reflects the thrown object straight back!
+                        if hasattr(osp, '_ab_stored'):
+                            _add_charge(osp, damage * 0.8)
+                        _st_redirect(
+                            st,
+                            osp,
+                            speed_mult=1.12,
+                            label='ОТРАЗИЛ!',
+                            sound='bsm_shield_parry',
+                            toward_owner=True,
+                        )
+                        return
+                    if (
                         not getattr(other, 'invincible', False)
-                        and not getattr(osp, '_ab_active', False)
                         and getattr(osp, 'shield', None) is None
                     ):
                         _st_push(other, opos, push_dir, bowl_mag, bowl_vel)
                     other.handlemessage(
                         bs.HitMessage(
                             pos=opos,
-                            source_player=bs.existing(source),
+                            source_player=bs.existing(st['source']),
                             force_direction=away,
                             flat_damage=damage,
                             hit_type='impact',
@@ -8872,22 +9174,23 @@ def _super_throw_launch(
                         )
                     )
                 else:
-                    _st_push(other, opos, push_dir, bowl_mag * 0.9, bowl_vel * 0.9)
-                _snd('bsm_punch_ultra' if is_mega else 'bsm_punch_heavy', 0.92, opos)
-                _flash(opos, col, 0.55 if is_mega else 0.45, 0.85, 0.90, 0.16)
+                    _st_push(other, opos, push_dir, bowl_mag * 0.85, bowl_vel * 0.85)
+                _snd('bsm_punch_heavy', 0.85, opos)
+                _flash(opos, cur_col, 0.45, 0.72, 0.85, 0.14)
                 bs.emitfx(
                     position=opos,
-                    velocity=(away[0] * (8.0 + 2.0 * level), 3.4, away[2] * (8.0 + 2.0 * level)),
-                    count=int(14 + 8 * level),
-                    scale=0.75,
-                    spread=0.45,
+                    velocity=(away[0] * 6.0, 3.0, away[2] * 6.0),
+                    count=14,
+                    scale=0.68,
+                    spread=0.40,
                     chunk_type='spark',
                 )
         except Exception:
-            _stop()
+            _st_stop(st)
 
-    holder.append(bs.Timer(_TICK, _step, repeat=True))
-    _FX_TIMERS.add(holder[0])
+    timer = bs.Timer(_TICK, _step, repeat=True)
+    st['timer'] = timer
+    _FX_TIMERS.add(timer)
 
 
 def _on_super_throw_check(
@@ -8944,9 +9247,8 @@ def _schedule_super_throw(spaz: Spaz, held: bs.Node | None) -> None:
             _stop(sp)
             return
         state['ticks'] += 1
-        # Wait until the engine actually releases hold_node (throw windup on Android).
         if sp.node.hold_node == held:
-            if state['ticks'] >= 18:  # 18 * 0.02s = 0.36s max wait.
+            if state['ticks'] >= 18:
                 _stop(sp)
             return
         _stop(sp)
